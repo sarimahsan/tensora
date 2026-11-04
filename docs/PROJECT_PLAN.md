@@ -1,0 +1,291 @@
+# TPUTune: Project Plan
+
+**A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
+
+Working name: TPUTune. Written for a senior engineering project; stack is JAX.
+
+---
+
+## 1. The Gap
+
+On NVIDIA GPUs, fine-tuning small and mid-size LLMs on cheap hardware is a solved convenience: Unsloth provides fast fused kernels for LoRA/QLoRA, and bitsandbytes provides 4-bit training. Both are built around NVIDIA GPUs (bitsandbytes also supports AMD, Intel and CPU, but not TPU).
+
+TPUs are easy to get (Colab, Kaggle, TPU Research Cloud) but there is no equivalent plug-and-play, memory-efficient LoRA/QLoRA trainer for them, and people who try often hit XLA recompilation, shape problems and cryptic errors.
+
+**Week 1 task: verify this gap yourself.** Before building, check what already exists (MaxText, Google's JAX post-training tooling, Keras LoRA, community repos). Write down what each does and does not cover. If something already covers your Must-haves, narrow your scope to what it doesn't (see Section 11).
+
+### Positioning statement (do not overclaim)
+> "A JAX-native LoRA/QLoRA trainer for TPU that avoids recompilation, fits larger models in less HBM, and exports adapters in standard PEFT format so they run on GPU inference stacks."
+
+Not: "Unsloth for TPU." Unsloth's speedups come from long-running, hand-tuned kernel work; do not promise to match them.
+
+---
+
+## 2. Scope
+
+### Must have (project passes with these)
+- Minimal Llama/Qwen-architecture model in JAX, loading real HF weights, with logit parity vs the PyTorch reference
+- LoRA training on TPU (bf16 base, fp32 LoRA params and optimizer state)
+- Sequence packing + fixed-shape batching so training compiles once (or a handful of times)
+- Gradient checkpointing (remat) and gradient accumulation
+- Orbax checkpointing and resume
+- PEFT-compatible adapter export, verified by loading in HF PEFT and in vLLM on a GPU
+- Benchmarks: memory, tokens/s, compile overhead, quality, vs at least two baselines
+- Colab/Kaggle-runnable notebook and README
+
+### Should have
+- Multi-chip data parallelism / FSDP-style sharding of the frozen base (7B-class model on a multi-chip slice)
+- INT8 weight-only base model (memory win with minimal quality loss)
+- Use JAX's TPU flash/splash attention kernels instead of naive attention
+- Profile-driven tuning (XProf / JAX profiler)
+
+### Stretch (do in this order, stop when time runs out)
+1. INT4 (NF4-style, group-wise) frozen base, with dequantization fused by XLA
+2. Custom Pallas dequant-matmul kernel if XLA fusion is not good enough
+3. Support a second model family (e.g. Gemma) or MoE-lite
+4. DPO or other preference tuning on top of the same engine
+
+### Non-goals
+- Pretraining, full fine-tuning at scale, or competing with MaxText for large-scale training
+- Matching Unsloth's GPU speedups
+- Supporting every HF architecture (support 1 family well, 2 if time allows)
+
+---
+
+## 3. Hardware Plan
+
+| Resource | Use |
+|---|---|
+| **TPU v5e** | Cost-efficient chip, small HBM per chip. Primary development target and the place where memory pressure (and therefore quantization) matters most. |
+| **TPU v6e** | Newer, faster chip with more HBM per chip. Headline throughput numbers and the "what changes on newer hardware" comparison. |
+| **L4 (24 GB)** | GPU baselines: HF PEFT and Unsloth on the same task/model. Also vLLM verification of exported adapters. |
+| **A100** | Baseline at larger scale; run the reference PyTorch/PEFT job for gradient/loss parity. |
+| **T4 (16 GB)** | "Budget GPU" comparison point: it is what free Colab offers, so it is the realistic alternative to a free TPU. |
+| **RTX 6000** | Optional second GPU baseline; check which generation you have. |
+
+**Fairness rule for comparisons:** report tokens/s per chip, peak memory per chip, and cost per million training tokens (you supply current prices or free-tier status). Never compare a multi-chip TPU slice to one GPU without normalizing.
+
+### Chip-specific plan (v5e and v6e)
+
+Approximate figures from memory, so confirm them in Google's TPU documentation for the exact slice you get: v5e has about 16 GB HBM per chip, v6e about 32 GB. v6e also has much higher bf16 compute and memory bandwidth, and a larger matrix unit (256x256 vs 128x128 on v5e).
+
+**What fits (weights only; activations, LoRA params, optimizer state and logits come on top):**
+
+| Model | bf16 weights | v5e (16 GB) | v6e (32 GB) |
+|---|---|---|---|
+| ~1.5B | ~3 GB | fits comfortably | fits comfortably |
+| ~3B | ~6 GB | fits with remat and moderate sequence length | fits comfortably |
+| ~7B | ~14 GB | does not fit on one chip in practice; needs multi-chip sharding or INT8/INT4 base | fits on one chip with LoRA and remat at modest sequence length |
+
+**Why this helps the project:**
+- On v5e the quantization story is real: INT8/INT4 is what lets a 7B-class model train on a single small chip. On v6e it is a bonus, not a necessity. Presenting both is a stronger result than either alone.
+- Build per-chip config presets (batch size, sequence length, remat policy, mesh shape) selected by reading the device kind and HBM size at startup.
+- Use 8-chip single-host slices (if available) for the sharding phase, and also test the 1-chip case, since that is what free tiers usually give.
+
+**Chip-specific experiments to add:**
+1. Cross-chip table: tokens/s per chip, peak HBM, and cost per million tokens on v5e vs v6e, same model and data
+2. LoRA rank vs matrix-unit tile size: ranks like 8 or 16 underfill the matrix unit; measure whether step time stays flat up to rank 128 (v5e) or 256 (v6e). This is a TPU-specific finding GPU tools do not report.
+3. Remat policy sweep per chip (v5e needs more recompute to fit; v6e can trade memory for speed)
+4. INT8: both chips have native int8 matrix support, so test weight-only INT8 first (memory win), then, as a stretch and with care for training quality, int8 activations to use the native path
+5. Dimension alignment: pad hidden/head dimensions to multiples of 128 (v5e) and 256 (v6e) where the model allows, and measure the effect
+
+---
+
+## 4. Key Technical Decisions (settle in Week 1 to 2)
+
+**Framework:** JAX + Flax NNX (or Equinox) + Optax + Orbax + safetensors. Write the model yourself (a Llama/Qwen-style decoder is a few hundred lines); this keeps control of shapes, sharding and LoRA injection, and is a great learning outcome.
+
+**Base model:** one small model first (about 1B to 3B, e.g. Qwen2.5-1.5B or Llama-3.2-1B/3B). Check exact architecture details when loading weights: rotary embedding convention, bias on QKV (Qwen has it), tied embeddings, RMSNorm epsilon, GQA head counts. Mismatches here are the most common source of "my logits do not match".
+
+**Precision:** bf16 base weights and activations; fp32 LoRA parameters, optimizer state, and loss computation.
+
+**LoRA design:** A initialized with small random values, B with zeros, scaling alpha/r, configurable rank and target modules (q,k,v,o and optionally MLP). Only LoRA params go through Optax; the base lives outside the optimizer (partition the parameter pytree into trainable and frozen).
+
+**Static shapes strategy (the core TPU-specific idea):**
+- Pack multiple examples into fixed-length rows (e.g. 2048 tokens) with segment IDs
+- Block-diagonal attention mask from segment IDs; reset rotary positions per segment
+- Completion-only loss masking
+- Optional small set of length buckets if packing is not used, with a hard cap on bucket count
+- Log the number of XLA compilations during training and assert it stays small
+
+**Adapter format:** match PEFT's saved layout (`adapter_config.json` + `adapter_model.safetensors`) and its tensor naming. Verify naming against a real adapter you save with PEFT, not from memory.
+
+---
+
+## 5. Implementation Roadmap (about 13 weeks; adjust to your deadline)
+
+### Phase 0: Verification and baselines (Week 1)
+- [ ] Survey existing TPU LoRA/fine-tuning options; write a one-page comparison (what exists, what it lacks)
+- [ ] Confirm TPU access, chip type, HBM, JAX version; run a JAX hello-world and a matmul benchmark to know the chip's practical throughput
+- [ ] Fix the benchmark task: one dataset, one model, one set of hyperparameters (e.g. text-to-SQL, since it has an objective eval: execution accuracy)
+- [ ] Run baseline fine-tuning with HF PEFT on L4 (and T4/A100), and with Unsloth on L4; record peak memory, tokens/s, final eval
+- [ ] Set up repo, CI skeleton, experiment logging
+- **Exit:** baseline numbers saved in `results/baselines/`; gap statement written with evidence.
+
+### Phase 1: Model and weight loading with parity (Weeks 2 to 3)
+- [ ] Implement the decoder (embedding, RMSNorm, RoPE, GQA attention, SwiGLU MLP, LM head) in JAX
+- [ ] Safetensors loader mapping HF names to your pytree
+- [ ] Parity tests: compare logits with the PyTorch reference on fixed prompts (tolerance in bf16 and fp32); test per-layer outputs when debugging
+- [ ] Greedy generation with a simple KV cache (needed for evaluation and for demos)
+- **Exit:** logits match the reference within tolerance; generated text is sensible.
+
+### Phase 2: LoRA training core (Weeks 3 to 5)
+- [ ] LoRA module injection with configurable rank, alpha, targets; trainable/frozen pytree split
+- [ ] Data pipeline: tokenization, chat templating, completion-only masks, packing with segment IDs, fixed-shape batches
+- [ ] Training step: jit, donated buffers, mixed precision, remat policy, gradient accumulation, AdamW with warmup/cosine schedule
+- [ ] Checkpointing and resume with Orbax
+- [ ] Compile accounting: count compilations and record compile time vs steady-state step time
+- [ ] Gradient/loss parity: run a few hundred steps in JAX and in PyTorch PEFT with identical data and init (as far as possible); compare loss curves
+- **Exit:** a LoRA run trains end to end on TPU with a loss curve that tracks the PyTorch baseline; compile count stays small.
+
+### Phase 3: PEFT-compatible export and GPU verification (Week 6)
+- [ ] Export adapter to PEFT layout
+- [ ] Load it in HF PEFT on GPU; compare logits against JAX with the same adapter
+- [ ] Serve it in vLLM on GPU; run the task eval through vLLM
+- [ ] Import path: load an existing PEFT adapter into JAX and continue training
+- **Exit:** an adapter trained on TPU runs on GPU with matching outputs. This is the main interoperability claim, so test it carefully.
+
+### Phase 4: Scaling on TPU (Weeks 7 to 8)
+- [ ] Build a device mesh; shard data (data parallel), then shard frozen base weights (FSDP-style) so models larger than one chip's HBM fit
+- [ ] Verify correctness: multi-chip loss equals single-chip loss for the same batch
+- [ ] Measure scaling efficiency across 1, 4, 8 chips (as available)
+- [ ] Try a larger model (e.g. 7B-class) if your slice allows
+- **Exit:** multi-chip training works and scaling numbers are recorded.
+
+### Phase 5: Quantized base model (Weeks 9 to 10)
+- [ ] INT8 weight-only: per-channel scales, dequantize on the fly inside the forward pass; frozen weights need no gradients, only activation gradients flow through
+- [ ] Measure memory saved, step-time change, and quality change vs bf16 LoRA
+- [ ] Stretch: INT4 group-wise (NF4-style codebook or uniform); first let XLA fuse the dequant, then profile; only write a Pallas kernel if the profile shows dequant is the bottleneck
+- [ ] Quality evaluation: same task, same hyperparameters; report loss and eval deltas honestly, including cases where quantization hurts
+- **Exit:** at least INT8 works with measured memory savings and quality numbers; INT4 attempted and reported either way.
+
+### Phase 6: Performance work (Weeks 10 to 11)
+- [ ] Profile with the JAX profiler/XProf: step time breakdown, MXU utilization, HBM usage, host-device input stalls
+- [ ] Replace naive attention with JAX's TPU flash/splash attention kernel; check masking with packed segments
+- [ ] Tune remat policy (memory vs recompute), batch size, sequence length
+- [ ] Input pipeline: prefetching so the TPU never waits on the host
+- [ ] Document each optimization with before/after numbers
+- **Exit:** a performance table showing what each change bought.
+
+### Phase 7: Packaging, evaluation, writing (Weeks 12 to 13)
+- [ ] YAML config + CLI (`tputune train`, `tputune export`, `tputune eval`) and a small Python API
+- [ ] Colab/Kaggle notebook that fine-tunes the SQL adapter end to end
+- [ ] Unit and integration tests, CI, docs, README with honest limitations
+- [ ] Final benchmark runs, figures scripted from raw results
+- [ ] Report, slides, demo script, recorded backup video
+- **Exit:** a stranger can reproduce your headline result from the notebook.
+
+---
+
+## 6. Evaluation Plan
+
+### Baselines
+- **B1:** HF PEFT (+ TRL if used) on L4, T4 and A100
+- **B2:** Unsloth on L4 (and T4 if supported)
+- **B3:** PyTorch/XLA + PEFT on TPU, if you can get it working (shows what "just run PyTorch on TPU" costs in compile time or crashes)
+- **B4:** Any existing JAX LoRA trainer found in Phase 0
+
+### Experiments
+1. **Correctness:** logit parity, loss-curve match vs PyTorch, adapter round-trip (JAX to PEFT to vLLM)
+2. **Quality:** task eval (e.g. SQL execution accuracy) for base vs fine-tuned, across TPUTune and baselines; same data and hyperparameters
+3. **Memory:** peak HBM/VRAM vs sequence length, batch size, rank, precision (bf16, INT8, INT4)
+4. **Throughput:** tokens/s per chip; compare packed vs unpacked
+5. **Compilation:** number of compiles and time-to-first-step; effect of packing/bucketing on recompiles
+6. **Scaling:** 1 to N chips efficiency
+7. **Cost:** cost per million training tokens using stated prices or free-tier assumptions
+8. **Ablations:** remat policy, attention kernel, packing on/off, LoRA rank, target modules
+
+### Reporting rules
+- Fix seeds; record exact JAX, libtpu, PyTorch, CUDA, driver and library versions
+- Discard warm-up/compile steps when reporting steady-state throughput, and report compile time separately
+- Report medians over multiple runs; keep raw logs in `results/`
+- One script per figure
+
+---
+
+## 7. Repository Layout
+
+```
+tputune/
+  model/          # decoder, RoPE, attention, weight loader
+  lora/           # LoRA modules, injection, merge, PEFT export/import
+  quant/          # INT8/INT4 quantization, dequant matmul, (optional) Pallas kernels
+  data/           # tokenization, templating, packing, batching
+  train/          # train step, optimizer, schedules, remat, checkpointing
+  parallel/       # mesh and sharding utilities
+  eval/           # task evals, generation, parity tests
+  cli/            # tputune command-line interface
+  configs/
+  notebooks/      # Colab/Kaggle demo
+  tests/
+  bench/          # baseline runners, profiling, plotting
+  docs/
+  results/
+```
+
+---
+
+## 8. Risks and Mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Logits do not match the reference | Per-layer comparison harness from day one; check RoPE convention, QKV bias, tied embeddings first |
+| Constant recompilation | Static-shape design from the start; assert compile count in tests |
+| TPU access is limited or preempted | Checkpoint often; keep a tiny-model config that trains on CPU/GPU for debugging; develop on small shapes |
+| Colab/Kaggle runtime or JAX version drift | Pin versions; test the notebook periodically |
+| Quantized training hurts quality | Report it as a finding; keep INT8 as the safe tier |
+| Unfair comparison to Unsloth/PEFT | Same model, data, hyperparameters, normalized per chip and per dollar |
+| PEFT export mismatch | Test against real PEFT-saved adapters and a vLLM load early (Phase 3), not at the end |
+| Existing tool already covers Must-haves | Phase 0 survey; pivot to the uncovered part (quantization, packing, export, or scaling) |
+| Scope creep | Weekly check against exit criteria; cut Stretch first |
+
+---
+
+## 9. Demo Script
+
+1. Open the Colab/Kaggle notebook on a TPU runtime
+2. Show the base model failing on a text-to-SQL prompt
+3. Start fine-tuning; show live loss, tokens/s, and the compile counter staying flat
+4. Export the adapter in PEFT format
+5. Switch to a GPU machine: load the adapter in vLLM and answer the same prompt correctly
+6. Show the memory/throughput charts: bf16 vs INT8 (vs INT4), TPU vs T4/L4 baselines
+7. Show the eval table (execution accuracy before and after)
+
+---
+
+## 10. Definition of Done
+
+- [ ] Fine-tunes a real 1B to 3B model with LoRA on TPU from a single config file
+- [ ] Logit and loss parity with a PyTorch reference demonstrated
+- [ ] Adapter round-trips to HF PEFT and vLLM on GPU with matching outputs
+- [ ] Training compiles a small, bounded number of times
+- [ ] At least INT8 base weights with measured memory and quality numbers
+- [ ] Benchmarks vs at least two baselines, normalized per chip and per cost
+- [ ] Reproducible notebook, README with honest limitations, tests passing in CI
+- [ ] Report that states clearly what is original, what reuses JAX/Optax/Orbax/HF components, and cites related work
+
+---
+
+## 11. If Phase 0 Shows Something Already Exists
+
+Do not drop the project. Narrow to the part nobody covers. Possible differentiators:
+- **GPU-compatible export + round-trip verification** (train on free TPU, serve on GPU)
+- **Quantized-base training on TPU** (INT8/INT4)
+- **Packing and recompile-free training** with measured compile-count evidence
+- **A rigorous cross-hardware benchmark** (TPU vs T4/L4/A100/RTX 6000) with cost normalization
+
+Any one of these, done carefully, is a solid senior project.
+
+---
+
+## 12. Reading List
+
+- LoRA and QLoRA papers
+- Unsloth and bitsandbytes documentation (to understand what you are comparing against)
+- JAX docs: sharding (`jax.sharding`, `shard_map`), `jax.checkpoint`, profiling, Pallas TPU docs
+- JAX TPU attention kernels (flash/splash attention in `jax.experimental.pallas.ops.tpu`)
+- MaxText source (for sharding and training-loop patterns)
+- "How to Scale Your Model" (JAX/TPU performance reasoning)
+- HF PEFT source: adapter file layout and key naming
+- Sequence packing papers/blog posts (segment-aware attention masking)
+

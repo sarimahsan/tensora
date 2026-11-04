@@ -1,0 +1,238 @@
+"""Safetensors and Hugging Face weight loader for TPUTune CausalLM."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+from flax import nnx
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from tputune.model.config import ModelConfig
+from tputune.model.decoder import CausalLM
+
+
+def _to_jax_array(tensor: Any, dtype: jnp.dtype) -> jax.Array:
+    """Convert a NumPy, JAX, or PyTorch tensor (including bfloat16) to a JAX array."""
+    if isinstance(tensor, jax.Array):
+        return tensor.astype(dtype)
+    if isinstance(tensor, np.ndarray):
+        return jnp.asarray(tensor, dtype=dtype)
+    # Handle PyTorch tensor without importing torch at top-level unless needed
+    if hasattr(tensor, "detach"):
+        t = tensor.detach().cpu()
+        # NumPy does not natively support torch.bfloat16 without ml_dtypes,
+        # so upcast to float32 before .numpy() and cast to target JAX dtype.
+        if str(t.dtype) == "torch.bfloat16":
+            t = t.to(dtype= getattr(__import__("torch"), "float32"))
+        return jnp.asarray(t.numpy(), dtype=dtype)
+    return jnp.asarray(tensor, dtype=dtype)
+
+
+def load_hf_state_dict(
+    model: CausalLM,
+    state_dict: Mapping[str, Any],
+    *,
+    strict: bool = True,
+) -> None:
+    """Populate a JAX `CausalLM` in-place from a Hugging Face state_dict."""
+    cfg = model.config
+    target_dtype = model.param_dtype
+    used_keys: set[str] = set()
+
+    def _get(key: str) -> jax.Array:
+        if key not in state_dict:
+            raise KeyError(f"Missing expected Hugging Face weight key: '{key}'")
+        used_keys.add(key)
+        return _to_jax_array(state_dict[key], target_dtype)
+
+    # 1. Token embeddings
+    model.embed_tokens.embedding.value = _get("model.embed_tokens.weight")
+
+    # 2. Decoder layers
+    for i, layer in enumerate(model.layers):
+        prefix = f"model.layers.{i}"
+        layer.input_layernorm.weight.value = _get(f"{prefix}.input_layernorm.weight")
+        layer.post_attention_layernorm.weight.value = _get(
+            f"{prefix}.post_attention_layernorm.weight"
+        )
+
+        # Self-attention projections (PyTorch Linear is [out, in] -> JAX Linear is [in, out])
+        for proj_name, has_bias in (
+            ("q_proj", cfg.qkv_bias),
+            ("k_proj", cfg.qkv_bias),
+            ("v_proj", cfg.qkv_bias),
+            ("o_proj", cfg.o_bias),
+        ):
+            proj_mod = getattr(layer.self_attn, proj_name)
+            w = _get(f"{prefix}.self_attn.{proj_name}.weight")
+            proj_mod.kernel.value = jnp.swapaxes(w, 0, 1)
+            if has_bias:
+                b = _get(f"{prefix}.self_attn.{proj_name}.bias")
+                proj_mod.bias.value = b
+
+        # SwiGLU MLP projections
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mlp_mod = getattr(layer.mlp, mlp_name)
+            w = _get(f"{prefix}.mlp.{mlp_name}.weight")
+            mlp_mod.kernel.value = jnp.swapaxes(w, 0, 1)
+            if cfg.mlp_bias:
+                b = _get(f"{prefix}.mlp.{mlp_name}.bias")
+                mlp_mod.bias.value = b
+
+    # 3. Final RMSNorm
+    model.norm.weight.value = _get("model.norm.weight")
+
+    # 4. LM Head
+    if cfg.tie_word_embeddings:
+        if "lm_head.weight" in state_dict:
+            used_keys.add("lm_head.weight")
+    else:
+        assert model.lm_head is not None
+        lm_w = _get("lm_head.weight")
+        model.lm_head.kernel.value = jnp.swapaxes(lm_w, 0, 1)
+
+    if strict:
+        unused = set(state_dict.keys()) - used_keys
+        # Ignore rotary inv_freq buffers sometimes saved by older transformers checkpoints
+        unused = {k for k in unused if not k.endswith(".rotary_emb.inv_freq")}
+        if unused:
+            raise ValueError(f"Unrecognized keys in Hugging Face state_dict: {sorted(unused)}")
+
+
+def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
+    """Export a JAX `CausalLM` into a Hugging Face-compatible numpy tensor dict."""
+    cfg = model.config
+    state_dict: dict[str, np.ndarray] = {}
+
+    state_dict["model.embed_tokens.weight"] = np.asarray(
+        model.embed_tokens.embedding.value.astype(jnp.float32)
+    )
+
+    for i, layer in enumerate(model.layers):
+        prefix = f"model.layers.{i}"
+        state_dict[f"{prefix}.input_layernorm.weight"] = np.asarray(
+            layer.input_layernorm.weight.value.astype(jnp.float32)
+        )
+        state_dict[f"{prefix}.post_attention_layernorm.weight"] = np.asarray(
+            layer.post_attention_layernorm.weight.value.astype(jnp.float32)
+        )
+
+        for proj_name, has_bias in (
+            ("q_proj", cfg.qkv_bias),
+            ("k_proj", cfg.qkv_bias),
+            ("v_proj", cfg.qkv_bias),
+            ("o_proj", cfg.o_bias),
+        ):
+            proj_mod = getattr(layer.self_attn, proj_name)
+            state_dict[f"{prefix}.self_attn.{proj_name}.weight"] = np.asarray(
+                jnp.swapaxes(proj_mod.kernel.value, 0, 1).astype(jnp.float32)
+            )
+            if has_bias and proj_mod.bias is not None:
+                state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = np.asarray(
+                    proj_mod.bias.value.astype(jnp.float32)
+                )
+
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mlp_mod = getattr(layer.mlp, mlp_name)
+            state_dict[f"{prefix}.mlp.{mlp_name}.weight"] = np.asarray(
+                jnp.swapaxes(mlp_mod.kernel.value, 0, 1).astype(jnp.float32)
+            )
+            if cfg.mlp_bias and mlp_mod.bias is not None:
+                state_dict[f"{prefix}.mlp.{mlp_name}.bias"] = np.asarray(
+                    mlp_mod.bias.value.astype(jnp.float32)
+                )
+
+    state_dict["model.norm.weight"] = np.asarray(
+        model.norm.weight.value.astype(jnp.float32)
+    )
+    if not cfg.tie_word_embeddings and model.lm_head is not None:
+        state_dict["lm_head.weight"] = np.asarray(
+            jnp.swapaxes(model.lm_head.kernel.value, 0, 1).astype(jnp.float32)
+        )
+
+    return state_dict
+
+
+def load_safetensors_dir(model_dir: str | Path) -> dict[str, jax.Array]:
+    """Read single or sharded .safetensors files from a directory into JAX arrays."""
+    from safetensors import safe_open
+
+    path = Path(model_dir)
+    if path.is_file() and path.suffix == ".safetensors":
+        files = [path]
+    else:
+        index_file = path / "model.safetensors.index.json"
+        if index_file.is_file():
+            with open(index_file, "r", encoding="utf-8") as f:
+                index_data = json.load(f)
+            shard_names = sorted(set(index_data["weight_map"].values()))
+            files = [path / name for name in shard_names]
+        elif (path / "model.safetensors").is_file():
+            files = [path / "model.safetensors"]
+        else:
+            files = sorted(path.glob("*.safetensors"))
+            if not files:
+                raise FileNotFoundError(f"No .safetensors files found in {path}")
+
+    tensors: dict[str, jax.Array] = {}
+    for file_path in files:
+        with safe_open(str(file_path), framework="flax") as f:
+            for key in f.keys():
+                tensors[key] = f.get_tensor(key)
+    return tensors
+
+
+def load_hf_weights(
+    model_or_path: str | Path,
+    *,
+    config: ModelConfig | None = None,
+    dtype: jnp.dtype = jnp.bfloat16,
+    param_dtype: jnp.dtype = jnp.bfloat16,
+    strict: bool = True,
+) -> CausalLM:
+    """Instantiate a `CausalLM` and load Hugging Face safetensors weights from local path or Hub."""
+    path = Path(model_or_path)
+    if not path.exists():
+        from huggingface_hub import snapshot_download
+
+        local_dir = snapshot_download(
+            repo_id=str(model_or_path),
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+        path = Path(local_dir)
+
+    if config is None:
+        config = ModelConfig.from_hf_config(path)
+
+    model = CausalLM(config, dtype=dtype, param_dtype=param_dtype, rngs=nnx.Rngs(0))
+    tensors = load_safetensors_dir(path)
+    load_hf_state_dict(model, tensors, strict=strict)
+    return model
+
+
+def save_hf_safetensors(model: CausalLM, file_path: str | Path) -> Path:
+    """Save a `CausalLM` model's parameters into a `.safetensors` file in HF format."""
+    from safetensors.numpy import save_file
+
+    out_path = Path(file_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    state_dict = export_hf_state_dict(model)
+    save_file(state_dict, str(out_path))
+    return out_path
+
+
+def load_from_pytorch_model(
+    jax_model: CausalLM,
+    pt_model: Any,
+    *,
+    strict: bool = True,
+) -> CausalLM:
+    """Copy weights from an in-memory PyTorch `transformers` CausalLM into `jax_model`."""
+    pt_state = pt_model.state_dict()
+    load_hf_state_dict(jax_model, pt_state, strict=strict)
+    return jax_model
+
