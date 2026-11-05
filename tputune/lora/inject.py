@@ -1,0 +1,138 @@
+"""LoRA configuration and injection utilities for CausalLM."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from flax import nnx
+import jax
+import jax.numpy as jnp
+
+from tputune.lora.layer import LoRALinear
+from tputune.model.decoder import CausalLM
+
+
+@dataclass
+class LoRAConfig:
+    """Hyperparameters for LoRA parameter-efficient fine-tuning."""
+
+    r: int = 16
+    lora_alpha: float = 32.0
+    target_modules: list[str] = field(
+        default_factory=lambda: ["q_proj", "v_proj"]
+    )
+    lora_dropout: float = 0.0
+    adapter_dtype: str = "float32"
+
+    def to_peft_dict(self, base_model_name_or_path: str = "") -> dict[str, Any]:
+        """Generate Hugging Face PEFT-compatible `adapter_config.json` dictionary."""
+        return {
+            "base_model_name_or_path": base_model_name_or_path,
+            "peft_type": "LORA",
+            "task_type": "CAUSAL_LM",
+            "r": self.r,
+            "lora_alpha": self.lora_alpha,
+            "lora_dropout": self.lora_dropout,
+            "target_modules": self.target_modules,
+            "bias": "none",
+            "modules_to_save": None,
+        }
+
+
+def inject_lora(
+    model: CausalLM,
+    config: LoRAConfig,
+    *,
+    rngs: nnx.Rngs | None = None,
+) -> list[str]:
+    """Inject `LoRALinear` adapters into specified target modules of `model` in-place.
+
+    Args:
+        model: `CausalLM` instance from Phase 1.
+        config: `LoRAConfig` specifying rank, alpha, and target modules.
+        rngs: Optional `nnx.Rngs` for pseudo-random initialization.
+
+    Returns:
+        List of module path strings where LoRA was injected.
+    """
+    if rngs is None:
+        rngs = nnx.Rngs(42)
+
+    adapter_dtype = (
+        jnp.float32 if config.adapter_dtype == "float32" else jnp.bfloat16
+    )
+    injected_modules: list[str] = []
+
+    for i, layer in enumerate(model.layers):
+        # 1. Target attention projections (q_proj, k_proj, v_proj, o_proj)
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            if proj_name in config.target_modules and hasattr(layer.self_attn, proj_name):
+                curr_linear = getattr(layer.self_attn, proj_name)
+                if not isinstance(curr_linear, LoRALinear):
+                    lora_layer = LoRALinear(
+                        base_linear=curr_linear,
+                        r=config.r,
+                        lora_alpha=config.lora_alpha,
+                        lora_dropout=config.lora_dropout,
+                        adapter_dtype=adapter_dtype,
+                        rngs=rngs,
+                    )
+                    setattr(layer.self_attn, proj_name, lora_layer)
+                    injected_modules.append(f"layers.{i}.self_attn.{proj_name}")
+
+        # 2. Target MLP projections (gate_proj, up_proj, down_proj)
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            if mlp_name in config.target_modules and hasattr(layer.mlp, mlp_name):
+                curr_linear = getattr(layer.mlp, mlp_name)
+                if not isinstance(curr_linear, LoRALinear):
+                    lora_layer = LoRALinear(
+                        base_linear=curr_linear,
+                        r=config.r,
+                        lora_alpha=config.lora_alpha,
+                        lora_dropout=config.lora_dropout,
+                        adapter_dtype=adapter_dtype,
+                        rngs=rngs,
+                    )
+                    setattr(layer.mlp, mlp_name, lora_layer)
+                    injected_modules.append(f"layers.{i}.mlp.{mlp_name}")
+
+    return injected_modules
+
+
+def count_lora_parameters(model: CausalLM) -> dict[str, int]:
+    """Count trainable LoRA parameters versus total frozen base parameters."""
+    graphdef, state = nnx.split(model)
+
+    trainable_count = 0
+    total_count = 0
+
+    for path, val in state.flat_state():
+        num_elems = val.size if hasattr(val, "size") else 0
+        total_count += num_elems
+        if any("lora_" in str(p) for p in path):
+            trainable_count += num_elems
+
+    frozen_count = total_count - trainable_count
+    return {
+        "trainable_params": trainable_count,
+        "frozen_params": frozen_count,
+        "total_params": total_count,
+        "trainable_percent": (
+            (trainable_count / total_count * 100.0) if total_count > 0 else 0.0
+        ),
+    }
+
+
+def merge_lora_weights(model: CausalLM) -> None:
+    """Fold all injected LoRA weights back into the base linear kernels."""
+    for layer in model.layers:
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, proj_name, None)
+            if isinstance(mod, LoRALinear):
+                mod.merge_weights()
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, mlp_name, None)
+            if isinstance(mod, LoRALinear):
+                mod.merge_weights()
+
