@@ -42,3 +42,15 @@ try:
         jax.core.get_opaque_trace_state = _extend_core.get_opaque_trace_state
 except Exception:
     pass
+
+# Compatibility shim 4: Prevent Colab's `torch_tpu` from colliding with JAX's TPU lock
+try:
+    import torch
+
+    if hasattr(torch, "tpu"):
+        torch.tpu.is_available = lambda: False
+        torch.tpu.device_count = lambda: 0
+        torch.tpu.manual_seed = lambda seed: None
+        torch.tpu.manual_seed_all = lambda seed: None
+except Exception:
+    pass

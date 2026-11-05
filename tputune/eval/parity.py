@@ -48,6 +48,9 @@ def _pt_to_np_f32(tensor: Any) -> np.ndarray:
     """Convert a PyTorch tensor (including bfloat16) to a float32 NumPy array."""
     import torch
 
+    from tputune import disable_torch_tpu
+
+    disable_torch_tpu()
     return tensor.detach().cpu().to(torch.float32).numpy()
 
 
@@ -172,6 +175,10 @@ def build_hf_reference_model(config: ModelConfig, torch_dtype: Any = None) -> An
     """Instantiate an unpretrained Hugging Face PyTorch model matching `config`."""
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+    from tputune import disable_torch_tpu
+
+    disable_torch_tpu()
 
     if torch_dtype is None:
         torch_dtype = torch.float32

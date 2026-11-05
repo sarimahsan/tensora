@@ -150,6 +150,9 @@ def test_pytorch_layerwise_and_logit_parity(
     """Verify per-layer and final logit parity against Hugging Face PyTorch Qwen2 and Llama."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
+    from tputune import disable_torch_tpu
+
+    disable_torch_tpu()
 
     cfg = MODEL_PRESETS[preset_name]
     if preset_name == "tiny-llama":
