@@ -1,4 +1,4 @@
-﻿"""LoRA configuration and injection utilities for CausalLM."""
+"""LoRA configuration and injection utilities for CausalLM."""
 
 from __future__ import annotations
 
@@ -34,9 +34,11 @@ class LoRAConfig:
             "r": self.r,
             "lora_alpha": self.lora_alpha,
             "lora_dropout": self.lora_dropout,
-            "target_modules": self.target_modules,
+            "target_modules": list(self.target_modules),
             "bias": "none",
             "modules_to_save": None,
+            "inference_mode": True,
+            "init_lora_weights": True,
         }
 
 

@@ -1,4 +1,4 @@
-﻿"""Logit and layer-by-layer parity verification against Hugging Face PyTorch reference."""
+"""Logit and layer-by-layer parity verification against Hugging Face PyTorch reference."""
 
 from __future__ import annotations
 
@@ -169,6 +169,28 @@ def check_layerwise_parity(
     return _compute_metrics(
         jax_logits, pt_logits, atol=atol, layer_max_diffs=layer_max_diffs
     )
+
+
+def check_peft_parity(
+    jax_model: CausalLM,
+    pt_base_model: Any,
+    adapter_dir: str | Path,
+    input_ids: np.ndarray,
+    *,
+    atol: float = 1e-4,
+) -> ParityReport:
+    """Load an exported Tensora adapter into Hugging Face `PeftModel` and verify logit parity vs JAX."""
+    import torch
+    from peft import PeftModel
+    from tensora import disable_torch_tpu
+
+    disable_torch_tpu()
+
+    # Wrap the PyTorch base model with HF PeftModel loading our exported adapter
+    peft_model = PeftModel.from_pretrained(pt_base_model, str(adapter_dir))
+    peft_model.eval()
+
+    return check_logit_parity(jax_model, peft_model, input_ids, atol=atol)
 
 
 def build_hf_reference_model(config: ModelConfig, torch_dtype: Any = None) -> Any:

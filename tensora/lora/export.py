@@ -1,4 +1,4 @@
-﻿"""Hugging Face PEFT-compatible adapter export and import."""
+"""Hugging Face PEFT-compatible adapter export and import."""
 
 from __future__ import annotations
 
@@ -57,6 +57,8 @@ def export_peft_adapter(
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
+                peft_state_dict[f"{prefix}.lora_A.default.weight"] = a_weight
+                peft_state_dict[f"{prefix}.lora_B.default.weight"] = b_weight
 
         # 2. MLP projections
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
@@ -71,6 +73,8 @@ def export_peft_adapter(
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
+                peft_state_dict[f"{prefix}.lora_A.default.weight"] = a_weight
+                peft_state_dict[f"{prefix}.lora_B.default.weight"] = b_weight
 
     # Save tensors to adapter_model.safetensors
     weights_path = out_path / "adapter_model.safetensors"
@@ -123,35 +127,46 @@ def load_peft_adapter(
         for key in f.keys():
             tensors[key] = f.get_tensor(key)
 
+    def _find_tensor(prefix: str, mat: str) -> np.ndarray | None:
+        for key in (
+            f"{prefix}.{mat}.weight",
+            f"{prefix}.{mat}.default.weight",
+            f"{prefix.replace('base_model.model.', '')}.{mat}.weight",
+            f"{prefix.replace('base_model.model.', '')}.{mat}.default.weight",
+        ):
+            if key in tensors:
+                return tensors[key]
+        return None
+
     for i, layer in enumerate(model.layers):
         for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
             mod = getattr(layer.self_attn, proj_name, None)
             if isinstance(mod, LoRALinear):
                 prefix = f"base_model.model.model.layers.{i}.self_attn.{proj_name}"
-                a_key = f"{prefix}.lora_A.weight"
-                b_key = f"{prefix}.lora_B.weight"
-                if a_key in tensors and b_key in tensors:
+                a_arr = _find_tensor(prefix, "lora_A")
+                b_arr = _find_tensor(prefix, "lora_B")
+                if a_arr is not None and b_arr is not None:
                     # HF PEFT is (r, in) -> transpose back to JAX (in, r)
                     mod.lora_a.value = jnp.swapaxes(
-                        jnp.asarray(tensors[a_key], dtype=adapter_dtype), 0, 1
+                        jnp.asarray(a_arr, dtype=adapter_dtype), 0, 1
                     )
                     # HF PEFT is (out, r) -> transpose back to JAX (r, out)
                     mod.lora_b.value = jnp.swapaxes(
-                        jnp.asarray(tensors[b_key], dtype=adapter_dtype), 0, 1
+                        jnp.asarray(b_arr, dtype=adapter_dtype), 0, 1
                     )
 
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(layer.mlp, mlp_name, None)
             if isinstance(mod, LoRALinear):
                 prefix = f"base_model.model.model.layers.{i}.mlp.{mlp_name}"
-                a_key = f"{prefix}.lora_A.weight"
-                b_key = f"{prefix}.lora_B.weight"
-                if a_key in tensors and b_key in tensors:
+                a_arr = _find_tensor(prefix, "lora_A")
+                b_arr = _find_tensor(prefix, "lora_B")
+                if a_arr is not None and b_arr is not None:
                     mod.lora_a.value = jnp.swapaxes(
-                        jnp.asarray(tensors[a_key], dtype=adapter_dtype), 0, 1
+                        jnp.asarray(a_arr, dtype=adapter_dtype), 0, 1
                     )
                     mod.lora_b.value = jnp.swapaxes(
-                        jnp.asarray(tensors[b_key], dtype=adapter_dtype), 0, 1
+                        jnp.asarray(b_arr, dtype=adapter_dtype), 0, 1
                     )
 
     return lora_config
