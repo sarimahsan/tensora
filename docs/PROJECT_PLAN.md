@@ -161,9 +161,11 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 - [x] Test suite: `tests/test_phase4_parallel.py`
 - **Exit:** Multi-device training verified with zero-recompilation guarantees and tokens/second per chip profiling.
 
-### Phase 5: Quantized base model (Weeks 9 to 10)
-- [ ] INT8 weight-only: per-channel scales, dequantize on the fly inside the forward pass; frozen weights need no gradients, only activation gradients flow through
-- [ ] Measure memory saved, step-time change, and quality change vs bf16 LoRA
+### Phase 5: Quantized base model (Weeks 9 to 10) — [IMPLEMENTED & READY FOR TPU VERIFICATION]
+- [x] INT8 weight-only: per-channel scales, dequantize on the fly inside the forward pass; frozen weights need no gradients, only activation gradients flow through (`tensora/quant/int8.py`)
+- [x] Measure memory saved, step-time change, and quality change vs bf16 LoRA (`tensora/quant/metrics.py`)
+- [x] Colab QLoRA demo notebook (`notebooks/05_phase5_qlora_int8_training.ipynb`)
+- [x] Test suite: `tests/test_phase5_quant.py` (quantization roundtrip, QuantizedLinear forward accuracy, 50% memory reduction, zero-recompilation QLoRA training)
 - [ ] Stretch: INT4 group-wise (NF4-style codebook or uniform); first let XLA fuse the dequant, then profile; only write a Pallas kernel if the profile shows dequant is the bottleneck
 - [ ] Quality evaluation: same task, same hyperparameters; report loss and eval deltas honestly, including cases where quantization hurts
 - **Exit:** at least INT8 works with measured memory savings and quality numbers; INT4 attempted and reported either way.

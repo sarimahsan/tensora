@@ -135,3 +135,4 @@ def test_parallel_trainer_convergence_and_zero_recompilations() -> None:
     )
     assert metrics["tokens_per_sec_total"] > 0
     assert metrics["tokens_per_sec_per_chip"] > 0
+
