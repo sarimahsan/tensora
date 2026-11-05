@@ -134,7 +134,7 @@ def check_layerwise_parity(
         )
         hooks.append(
             layer.post_attention_layernorm.register_forward_hook(
-                f"layer_{i}.post_attention_layernorm"
+                _make_hook(f"layer_{i}.post_attention_layernorm")
             )
         )
         hooks.append(layer.mlp.register_forward_hook(_make_hook(f"layer_{i}.mlp")))

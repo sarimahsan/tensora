@@ -108,17 +108,17 @@ def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
     cfg = model.config
     state_dict: dict[str, np.ndarray] = {}
 
-    state_dict["model.embed_tokens.weight"] = np.asarray(
-        model.embed_tokens.embedding.value.astype(jnp.float32)
+    state_dict["model.embed_tokens.weight"] = np.ascontiguousarray(
+        np.asarray(model.embed_tokens.embedding.value.astype(jnp.float32))
     )
 
     for i, layer in enumerate(model.layers):
         prefix = f"model.layers.{i}"
-        state_dict[f"{prefix}.input_layernorm.weight"] = np.asarray(
-            layer.input_layernorm.weight.value.astype(jnp.float32)
+        state_dict[f"{prefix}.input_layernorm.weight"] = np.ascontiguousarray(
+            np.asarray(layer.input_layernorm.weight.value.astype(jnp.float32))
         )
-        state_dict[f"{prefix}.post_attention_layernorm.weight"] = np.asarray(
-            layer.post_attention_layernorm.weight.value.astype(jnp.float32)
+        state_dict[f"{prefix}.post_attention_layernorm.weight"] = np.ascontiguousarray(
+            np.asarray(layer.post_attention_layernorm.weight.value.astype(jnp.float32))
         )
 
         for proj_name, has_bias in (
@@ -128,30 +128,30 @@ def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
             ("o_proj", cfg.o_bias),
         ):
             proj_mod = getattr(layer.self_attn, proj_name)
-            state_dict[f"{prefix}.self_attn.{proj_name}.weight"] = np.asarray(
-                jnp.swapaxes(proj_mod.kernel.value, 0, 1).astype(jnp.float32)
+            state_dict[f"{prefix}.self_attn.{proj_name}.weight"] = np.ascontiguousarray(
+                np.asarray(jnp.swapaxes(proj_mod.kernel.value, 0, 1).astype(jnp.float32))
             )
             if has_bias and proj_mod.bias is not None:
-                state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = np.asarray(
-                    proj_mod.bias.value.astype(jnp.float32)
+                state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = np.ascontiguousarray(
+                    np.asarray(proj_mod.bias.value.astype(jnp.float32))
                 )
 
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mlp_mod = getattr(layer.mlp, mlp_name)
-            state_dict[f"{prefix}.mlp.{mlp_name}.weight"] = np.asarray(
-                jnp.swapaxes(mlp_mod.kernel.value, 0, 1).astype(jnp.float32)
+            state_dict[f"{prefix}.mlp.{mlp_name}.weight"] = np.ascontiguousarray(
+                np.asarray(jnp.swapaxes(mlp_mod.kernel.value, 0, 1).astype(jnp.float32))
             )
             if cfg.mlp_bias and mlp_mod.bias is not None:
-                state_dict[f"{prefix}.mlp.{mlp_name}.bias"] = np.asarray(
-                    mlp_mod.bias.value.astype(jnp.float32)
+                state_dict[f"{prefix}.mlp.{mlp_name}.bias"] = np.ascontiguousarray(
+                    np.asarray(mlp_mod.bias.value.astype(jnp.float32))
                 )
 
-    state_dict["model.norm.weight"] = np.asarray(
-        model.norm.weight.value.astype(jnp.float32)
+    state_dict["model.norm.weight"] = np.ascontiguousarray(
+        np.asarray(model.norm.weight.value.astype(jnp.float32))
     )
     if not cfg.tie_word_embeddings and model.lm_head is not None:
-        state_dict["lm_head.weight"] = np.asarray(
-            jnp.swapaxes(model.lm_head.kernel.value, 0, 1).astype(jnp.float32)
+        state_dict["lm_head.weight"] = np.ascontiguousarray(
+            np.asarray(jnp.swapaxes(model.lm_head.kernel.value, 0, 1).astype(jnp.float32))
         )
 
     return state_dict
@@ -180,9 +180,9 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, jax.Array]:
 
     tensors: dict[str, jax.Array] = {}
     for file_path in files:
-        with safe_open(str(file_path), framework="flax") as f:
+        with safe_open(str(file_path), framework="numpy") as f:
             for key in f.keys():
-                tensors[key] = f.get_tensor(key)
+                tensors[key] = jnp.asarray(f.get_tensor(key))
     return tensors
 
 
