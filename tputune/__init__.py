@@ -14,8 +14,7 @@ try:
 except Exception:
     pass
 
-# Compatibility shim 2: Flax NNX compilation passes `abstracted_axes=None` to `jax.jit`,
-# which causes a TypeError on JAX versions where `abstracted_axes` is not a parameter.
+# Compatibility shim 2: Flax NNX compilation passes `abstracted_axes=None` to `jax.jit`
 _orig_jit = jax.jit
 try:
     _orig_jit(lambda x: x, abstracted_axes=None)
@@ -28,5 +27,14 @@ except TypeError:
         return _orig_jit(fun, **kwargs)
 
     jax.jit = _patched_jit
+
+# Compatibility shim 3: jax.core.get_opaque_trace_state was moved to jax.extend.core in modern JAX
+try:
+    import jax.extend.core as _extend_core
+
+    if hasattr(_extend_core, "get_opaque_trace_state"):
+        jax.core.get_opaque_trace_state = _extend_core.get_opaque_trace_state
+except Exception:
+    pass
 
 __version__ = "0.1.0"

@@ -29,6 +29,13 @@ except TypeError:
         return _orig_jit(fun, **kwargs)
     jax.jit = _patched_jit
 
+try:
+    import jax.extend.core as _extend_core
+    if hasattr(_extend_core, "get_opaque_trace_state"):
+        jax.core.get_opaque_trace_state = _extend_core.get_opaque_trace_state
+except Exception:
+    pass
+
 from flax import nnx
 import jax.numpy as jnp
 import numpy as np
@@ -148,6 +155,7 @@ def test_pytorch_layerwise_and_logit_parity(
         cfg = ModelConfig(
             **{
                 **cfg.__dict__,
+                "max_position_embeddings": 16384,
                 "rope_scaling": {
                     "factor": 32.0,
                     "high_freq_factor": 4.0,
