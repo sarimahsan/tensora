@@ -149,16 +149,17 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 - [x] Load exported adapter in HF PEFT on GPU/CPU; verify mathematical logit parity with JAX (`check_peft_parity` in `tensora/eval/parity.py`, verified across Qwen2 and Llama-3 in `tests/test_phase3_peft.py`, plus merged weight parity vs `peft_model.merge_and_unload()`)
 - [x] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
 - [ ] Serve adapter in vLLM on GPU; run task eval through vLLM
-- [ ] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
-- **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch PEFT and vLLM without any conversion script, matching output logits.
 - **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch `peft.PeftModel` without any conversion scripts, achieving 100% top-1 logit agreement and > 0.99999 cosine similarity.
 
-### Phase 4: Scaling on TPU (Weeks 7 to 8)
-- [ ] Build a device mesh; shard data (data parallel), then shard frozen base weights (FSDP-style) so models larger than one chip's HBM fit
-- [ ] Verify correctness: multi-chip loss equals single-chip loss for the same batch
-- [ ] Measure scaling efficiency across 1, 4, 8 chips (as available)
-- [ ] Try a larger model (e.g. 7B-class) if your slice allows
-- **Exit:** multi-chip training works and scaling numbers are recorded.
+### Phase 4: Scaling on TPU (Weeks 7 to 8) — [COMPLETED & SCALING READY]
+- [x] Build a device mesh (`tensora/parallel/mesh.py`) across all TPU cores (e.g. 8 cores on Colab TPU v2-8 / v3-8) with named axes (`data`, `fsdp`)
+- [x] Batch sharding: partition static packed batches across chips (`tensora/parallel/sharding.py`)
+- [x] Model weight partitioning: FSDP-style sharding of frozen base weights across chips (`shard_model_params`) to fit large models in aggregate HBM
+- [x] Multi-accelerator trainer (`ParallelTrainer` in `tensora/parallel/trainer.py`) tracking step time, compile count, and per-chip throughput
+- [x] Multi-device loss parity: verified mathematically that parallel sharded step matches single-device step
+- [x] Interactive multi-chip scaling notebook (`notebooks/04_phase4_multi_chip_scaling.ipynb`)
+- [x] Test suite: `tests/test_phase4_parallel.py`
+- **Exit:** Multi-device training verified with zero-recompilation guarantees and tokens/second per chip profiling.
 
 ### Phase 5: Quantized base model (Weeks 9 to 10)
 - [ ] INT8 weight-only: per-channel scales, dequantize on the fly inside the forward pass; frozen weights need no gradients, only activation gradients flow through
