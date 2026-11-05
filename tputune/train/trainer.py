@@ -37,9 +37,10 @@ def create_optimizer(
     """Create Optax AdamW optimizer tracking only `LoRAParam` variables."""
     warmup_steps = min(config.warmup_steps, max(0, config.total_steps - 1))
     decay_steps = max(config.total_steps, warmup_steps + 1)
+    init_lr = config.learning_rate / float(warmup_steps + 1)
 
     schedule = optax.warmup_cosine_decay_schedule(
-        init_value=0.0,
+        init_value=init_lr,
         peak_value=config.learning_rate,
         warmup_steps=warmup_steps,
         decay_steps=decay_steps,
