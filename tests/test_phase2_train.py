@@ -1,4 +1,4 @@
-"""Phase 2 unit and integration tests: LoRA injection, sequence packing, training step, and compile accounting."""
+﻿"""Phase 2 unit and integration tests: LoRA injection, sequence packing, training step, and compile accounting."""
 
 from __future__ import annotations
 
@@ -11,24 +11,24 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tputune.data.packer import (
+from tensora.data.packer import (
     PackedBatch,
     TokenizedExample,
     create_packed_batches,
     pack_examples_into_rows,
 )
-from tputune.lora.export import export_peft_adapter, load_peft_adapter
-from tputune.lora.inject import (
+from tensora.lora.export import export_peft_adapter, load_peft_adapter
+from tensora.lora.inject import (
     LoRAConfig,
     count_lora_parameters,
     inject_lora,
     merge_lora_weights,
 )
-from tputune.lora.layer import LoRAParam
-from tputune.model.config import MODEL_PRESETS
-from tputune.model.decoder import CausalLM
-from tputune.train.loss import compute_masked_cross_entropy
-from tputune.train.trainer import Trainer, TrainingConfig
+from tensora.lora.layer import LoRAParam
+from tensora.model.config import MODEL_PRESETS
+from tensora.model.decoder import CausalLM
+from tensora.train.loss import compute_masked_cross_entropy
+from tensora.train.trainer import Trainer, TrainingConfig
 
 
 def test_lora_initial_output_matches_base() -> None:

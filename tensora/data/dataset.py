@@ -1,10 +1,10 @@
-"""Dataset loading, templating, and tokenization utilities."""
+﻿"""Dataset loading, templating, and tokenization utilities."""
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
-from tputune.data.packer import TokenizedExample, create_packed_batches, PackedBatch
+from tensora.data.packer import TokenizedExample, create_packed_batches, PackedBatch
 
 
 def format_instruction_prompt(

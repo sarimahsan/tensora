@@ -1,4 +1,4 @@
-"""Lightweight LoRA checkpointing and resume utilities."""
+﻿"""Lightweight LoRA checkpointing and resume utilities."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tputune.lora.export import export_peft_adapter, load_peft_adapter
-from tputune.lora.inject import LoRAConfig
-from tputune.model.decoder import CausalLM
+from tensora.lora.export import export_peft_adapter, load_peft_adapter
+from tensora.lora.inject import LoRAConfig
+from tensora.model.decoder import CausalLM
 
 
 def save_checkpoint(
@@ -29,7 +29,7 @@ def save_checkpoint(
     )
 
     metadata = {"step": step}
-    with open(out_dir / "tputune_metadata.json", "w", encoding="utf-8") as f:
+    with open(out_dir / "tensora_metadata.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
 
     return out_dir
@@ -44,7 +44,7 @@ def load_checkpoint(
     config = load_peft_adapter(model, path)
 
     step = 0
-    meta_file = path / "tputune_metadata.json"
+    meta_file = path / "tensora_metadata.json"
     if meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             meta = json.load(f)

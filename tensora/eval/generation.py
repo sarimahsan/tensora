@@ -1,4 +1,4 @@
-"""Greedy autoregressive generation with static-shape KV caching."""
+﻿"""Greedy autoregressive generation with static-shape KV caching."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tputune.model.attention import LayerKVCache
-from tputune.model.config import ModelConfig
-from tputune.model.decoder import CausalLM
+from tensora.model.attention import LayerKVCache
+from tensora.model.config import ModelConfig
+from tensora.model.decoder import CausalLM
 
 
 def init_kv_caches(

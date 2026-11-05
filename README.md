@@ -1,4 +1,4 @@
-# TPUTune
+# Tensora
 
 **A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
 
@@ -9,7 +9,7 @@ See [`docs/PROJECT_PLAN.md`](docs/PROJECT_PLAN.md) for the full project roadmap,
 ## Repository Layout
 
 ```text
-tputune/
+tensora/
   model/          # Decoder, RoPE, attention, weight loader
   lora/           # LoRA modules, injection, merge, PEFT export/import
   quant/          # INT8/INT4 quantization, dequant matmul, Pallas kernels
@@ -17,7 +17,7 @@ tputune/
   train/          # Train step, optimizer, schedules, remat, checkpointing
   parallel/       # Mesh and sharding utilities
   eval/           # Task evals, generation, parity tests
-  cli/            # tputune command-line interface
+  cli/            # tensora command-line interface
 configs/          # Per-chip and per-model YAML configurations
 notebooks/        # Colab/Kaggle runnable notebooks
 tests/            # Unit, parity, and compile-count tests

@@ -1,4 +1,4 @@
-"""LoRA configuration and injection utilities for CausalLM."""
+﻿"""LoRA configuration and injection utilities for CausalLM."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 
-from tputune.lora.layer import LoRALinear, LoRAParam
-from tputune.model.decoder import CausalLM
+from tensora.lora.layer import LoRALinear, LoRAParam
+from tensora.model.decoder import CausalLM
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""Phase 1 unit and parity tests: RoPE, GQA, segment isolation, safetensors, KV cache, and HF parity."""
+﻿"""Phase 1 unit and parity tests: RoPE, GQA, segment isolation, safetensors, KV cache, and HF parity."""
 
 from __future__ import annotations
 
@@ -41,16 +41,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tputune.eval.generation import generate_greedy
-from tputune.eval.parity import build_hf_reference_model, check_layerwise_parity
-from tputune.model.config import MODEL_PRESETS, ModelConfig
-from tputune.model.decoder import CausalLM
-from tputune.model.loader import (
+from tensora.eval.generation import generate_greedy
+from tensora.eval.parity import build_hf_reference_model, check_layerwise_parity
+from tensora.model.config import MODEL_PRESETS, ModelConfig
+from tensora.model.decoder import CausalLM
+from tensora.model.loader import (
     load_from_pytorch_model,
     load_hf_weights,
     save_hf_safetensors,
 )
-from tputune.model.rope import build_segment_position_ids
+from tensora.model.rope import build_segment_position_ids
 
 
 def test_rope_segment_position_ids() -> None:
@@ -150,7 +150,7 @@ def test_pytorch_layerwise_and_logit_parity(
     """Verify per-layer and final logit parity against Hugging Face PyTorch Qwen2 and Llama."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    from tputune import disable_torch_tpu
+    from tensora import disable_torch_tpu
 
     disable_torch_tpu()
 
