@@ -142,9 +142,24 @@ def quantize_model_int8(
 
 def quantize_lora_model_int8(
     model: CausalLM,
+    quantize_all_linear: bool = True,
     compute_dtype: jnp.dtype = jnp.bfloat16,
 ) -> list[str]:
-    """Convert all base linear projections inside already-injected LoRALinear modules to INT8."""
+    """Convert base model linear projections in a LoRA model to INT8 for QLoRA.
+
+    Args:
+        model: `CausalLM` instance with LoRA injected.
+        quantize_all_linear: If True (default for QLoRA), quantizes all linear projections
+            in the base model (both LoRA-adapted and frozen non-adapted projections).
+            If False, only quantizes base projections inside LoRALinear modules.
+        compute_dtype: Target computation dtype for activations.
+
+    Returns:
+        List of quantized module paths.
+    """
+    if quantize_all_linear:
+        return quantize_model_int8(model, compute_dtype=compute_dtype)
+
     quantized: list[str] = []
     for i, layer in enumerate(model.layers):
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
