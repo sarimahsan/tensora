@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-# Compatibility shim for JAX/Flax version mismatch on older TPU environments
+# Compatibility shims for JAX/Flax version mismatch on older TPU environments
+import functools
 import jax
 try:
     import jax._src.core as _core
@@ -15,6 +16,18 @@ try:
         _core.MutableArray = type("MutableArray", (), {})
 except Exception:
     pass
+
+_orig_jit = jax.jit
+try:
+    _orig_jit(lambda x: x, abstracted_axes=None)
+except TypeError:
+    @functools.wraps(_orig_jit)
+    def _patched_jit(fun=None, **kwargs):
+        kwargs.pop("abstracted_axes", None)
+        if fun is None:
+            return lambda f: _orig_jit(f, **kwargs)
+        return _orig_jit(fun, **kwargs)
+    jax.jit = _patched_jit
 
 from flax import nnx
 import jax.numpy as jnp

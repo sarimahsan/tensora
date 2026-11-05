@@ -1,8 +1,9 @@
 """TPUTune: Memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU."""
 
+import functools
 import jax
 
-# Compatibility shim: some Flax NNX versions expect `mutable_array` in `jax._src.core`
+# Compatibility shim 1: some Flax NNX versions expect `mutable_array` in `jax._src.core`
 try:
     import jax._src.core as _core
 
@@ -12,5 +13,20 @@ try:
         _core.MutableArray = type("MutableArray", (), {})
 except Exception:
     pass
+
+# Compatibility shim 2: Flax NNX compilation passes `abstracted_axes=None` to `jax.jit`,
+# which causes a TypeError on JAX versions where `abstracted_axes` is not a parameter.
+_orig_jit = jax.jit
+try:
+    _orig_jit(lambda x: x, abstracted_axes=None)
+except TypeError:
+    @functools.wraps(_orig_jit)
+    def _patched_jit(fun=None, **kwargs):
+        kwargs.pop("abstracted_axes", None)
+        if fun is None:
+            return lambda f: _orig_jit(f, **kwargs)
+        return _orig_jit(fun, **kwargs)
+
+    jax.jit = _patched_jit
 
 __version__ = "0.1.0"
