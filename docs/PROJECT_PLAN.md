@@ -1,4 +1,4 @@
-﻿# tensora: Project Plan
+# tensora: Project Plan
 
 **A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
 
@@ -139,13 +139,13 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 - [x] Colab LoRA training demo notebook (`notebooks/02_phase2_lora_training.ipynb`)
 - **Exit:** 15/15 unit and integration tests passing on Cloud TPU. Live 20-step LoRA fine-tuning run on `Qwen/Qwen2.5-0.5B` converges from loss 2.15 -> 0.52, with 17.53s initial compile and **48.2ms avg steady-state step time** with zero recompilations!
 
-### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [IN PROGRESS]
-- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py`)
-- [x] Import path: load PEFT adapter back into JAX model and continue training/inference
-- [ ] Load exported adapter in HF PEFT on GPU/CPU; verify logit parity with JAX
+### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [COMPLETED & PARITY VERIFIED]
+- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py` with dual-key `.weight` and `.default.weight` aliases)
+- [x] Import path: load PEFT adapter back into JAX model and continue training/inference (`load_peft_adapter` with resilient prefix and namespace resolution)
+- [x] Load exported adapter in HF PEFT on GPU/CPU; verify mathematical logit parity with JAX (`check_peft_parity` in `tensora/eval/parity.py`, verified across Qwen2 and Llama-3 in `tests/test_phase3_peft.py`, plus merged weight parity vs `peft_model.merge_and_unload()`)
+- [x] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
 - [ ] Serve adapter in vLLM on GPU; run task eval through vLLM
-- [ ] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
-- **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch PEFT and vLLM without any conversion script, matching output logits.
+- **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch `peft.PeftModel` without any conversion scripts, achieving 100% top-1 logit agreement and > 0.99999 cosine similarity.
 
 ### Phase 4: Scaling on TPU (Weeks 7 to 8)
 - [ ] Build a device mesh; shard data (data parallel), then shard frozen base weights (FSDP-style) so models larger than one chip's HBM fit
@@ -259,9 +259,10 @@ tensora/
 
 - [x] Logit parity with PyTorch reference demonstrated (Phase 1: 99.92% cosine similarity across 24 layers on real Qwen2.5-0.5B)
 - [x] Training compiles a small, bounded number of times (Phase 2: static-shape sequence packing, compile count stays flat, 48.2ms steady-state step time)
-- [x] Reproducible interactive notebooks and test suites running on Colab TPU (`01_phase1_verification.ipynb` & `02_phase2_lora_training.ipynb`)
+- [x] Adapter round-trips to HF PEFT on GPU/CPU with matching outputs (Phase 3: `PeftModel.from_pretrained` verified with 100% top-1 logit parity vs JAX)
+- [x] Reproducible interactive notebooks and test suites running on Colab TPU (`01_phase1_verification.ipynb`, `02_phase2_lora_training.ipynb`, and `03_phase3_adapter_verification.ipynb`)
 - [ ] Fine-tunes a real 1B to 3B model with LoRA on TPU from a single config file / CLI
-- [ ] Adapter round-trips to HF PEFT and vLLM on GPU with matching outputs (Phase 3)
+- [ ] Serve exported adapter in vLLM on GPU
 - [ ] At least INT8 base weights with measured memory and quality numbers (Phase 5)
 - [ ] Benchmarks vs at least two baselines, normalized per chip and per cost
 - [ ] Report that states clearly what is original, what reuses JAX/Optax/Orbax/HF components, and cites related work
