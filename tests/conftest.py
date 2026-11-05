@@ -3,6 +3,12 @@
 import functools
 import jax
 
+# Use highest matmul precision on TPU to match float32 IEEE reference
+try:
+    jax.config.update("jax_default_matmul_precision", "highest")
+except Exception:
+    pass
+
 # Compatibility shim 1: some Flax NNX versions import `mutable_array` from `jax._src.core`
 try:
     import jax._src.core as _core
