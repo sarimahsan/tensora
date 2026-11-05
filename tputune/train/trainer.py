@@ -35,11 +35,14 @@ def create_optimizer(
     config: TrainingConfig,
 ) -> tuple[nnx.Optimizer, optax.Schedule]:
     """Create Optax AdamW optimizer tracking only `LoRAParam` variables."""
+    warmup_steps = min(config.warmup_steps, max(0, config.total_steps - 1))
+    decay_steps = max(config.total_steps, warmup_steps + 1)
+
     schedule = optax.warmup_cosine_decay_schedule(
         init_value=0.0,
         peak_value=config.learning_rate,
-        warmup_steps=config.warmup_steps,
-        decay_steps=config.total_steps,
+        warmup_steps=warmup_steps,
+        decay_steps=decay_steps,
         end_value=config.min_learning_rate,
     )
 
@@ -90,7 +93,10 @@ class Trainer:
         ) -> jax.Array:
             grad_fn = nnx.value_and_grad(compute_loss, wrt=LoRAParam)
             loss, grads = grad_fn(model, batch)
-            optimizer.update(grads)
+            try:
+                optimizer.update(model, grads)
+            except TypeError:
+                optimizer.update(grads)
             return loss
 
         self._jitted_step = _train_step

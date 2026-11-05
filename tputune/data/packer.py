@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 
-@dataclass(frozen=True)
-class PackedBatch:
-    """A fixed-shape batch of packed sequences with segment IDs and loss masks."""
+class PackedBatch(NamedTuple):
+    """A fixed-shape batch of packed sequences with segment IDs and loss masks (JAX PyTree)."""
 
     input_ids: jax.Array    # (batch_size, max_seq_len) int32
     labels: jax.Array       # (batch_size, max_seq_len) int32

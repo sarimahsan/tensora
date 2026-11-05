@@ -9,7 +9,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 
-from tputune.lora.layer import LoRALinear
+from tputune.lora.layer import LoRALinear, LoRAParam
 from tputune.model.decoder import CausalLM
 
 
@@ -100,20 +100,15 @@ def inject_lora(
     return injected_modules
 
 
-def count_lora_parameters(model: CausalLM) -> dict[str, int]:
+def count_lora_parameters(model: CausalLM) -> dict[str, int | float]:
     """Count trainable LoRA parameters versus total frozen base parameters."""
-    graphdef, state = nnx.split(model)
+    lora_leaves = jax.tree_util.tree_leaves(nnx.state(model, LoRAParam))
+    all_leaves = jax.tree_util.tree_leaves(nnx.state(model, nnx.Param))
 
-    trainable_count = 0
-    total_count = 0
-
-    for path, val in state.flat_state():
-        num_elems = val.size if hasattr(val, "size") else 0
-        total_count += num_elems
-        if any("lora_" in str(p) for p in path):
-            trainable_count += num_elems
-
+    trainable_count = sum(int(x.size) for x in lora_leaves if hasattr(x, "size"))
+    total_count = sum(int(x.size) for x in all_leaves if hasattr(x, "size"))
     frozen_count = total_count - trainable_count
+
     return {
         "trainable_params": trainable_count,
         "frozen_params": frozen_count,
