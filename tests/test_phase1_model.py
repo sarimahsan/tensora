@@ -5,6 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+# Compatibility shim for JAX/Flax version mismatch on older TPU environments
+import jax
+try:
+    import jax._src.core as _core
+    if not hasattr(_core, "mutable_array"):
+        _core.mutable_array = lambda x: x
+    if not hasattr(_core, "MutableArray"):
+        _core.MutableArray = type("MutableArray", (), {})
+except Exception:
+    pass
+
 from flax import nnx
 import jax.numpy as jnp
 import numpy as np
