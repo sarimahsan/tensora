@@ -91,7 +91,8 @@ class Trainer:
             optimizer: nnx.Optimizer,
             batch: PackedBatch,
         ) -> jax.Array:
-            grad_fn = nnx.value_and_grad(compute_loss, wrt=LoRAParam)
+            diff_state = nnx.DiffState(0, LoRAParam)
+            grad_fn = nnx.value_and_grad(compute_loss, argnums=diff_state)
             loss, grads = grad_fn(model, batch)
             try:
                 optimizer.update(model, grads)
