@@ -1,8 +1,8 @@
-﻿# tputune: Project Plan
+﻿# tensora: Project Plan
 
 **A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
 
-Working name: tputune. Written for a senior engineering project; stack is JAX.
+Working name: tensora. Written for a senior engineering project; stack is JAX.
 
 ---
 
@@ -117,36 +117,36 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 ### Phase 0: Verification and baselines (Week 1) — [COMPLETED]
 - [x] Survey existing TPU LoRA/fine-tuning options; write a comparison (what exists, what it lacks) — documented in `docs/PHASE0_RESEARCH_SURVEY.md`
 - [x] Confirm TPU access, chip type, HBM, JAX version on Google Colab TPU runtime (JAX 0.11.2, Flax NNX 0.10.x, Python 3.13)
-- [x] Fix the benchmark task: Text-to-SQL instruction fine-tuning (`tputune/data/dataset.py`)
+- [x] Fix the benchmark task: Text-to-SQL instruction fine-tuning (`tensora/data/dataset.py`)
 - [ ] Run baseline fine-tuning with HF PEFT on L4 (and T4/A100), and with Unsloth on L4; record peak memory, tokens/s, final eval
 - [x] Set up repo, pyproject.toml, tests harness, and interactive notebooks
 - **Exit:** Gap statement and competitive landscape verified in `docs/PHASE0_RESEARCH_SURVEY.md`.
 
 ### Phase 1: Model and weight loading with parity (Weeks 2 to 3) — [COMPLETED & TPU VERIFIED]
-- [x] Implement the decoder (embedding, RMSNorm, RoPE with standard & Llama-3 scaling, GQA attention with segment-ID block masking, SwiGLU MLP, LM head) in JAX/Flax NNX (`tputune/model/`)
-- [x] Safetensors loader mapping HF names to JAX state dict, with both directory and in-memory PyTorch loader (`tputune/model/loader.py`)
-- [x] Parity tests: compare layer-by-layer intermediates and final logits with PyTorch reference (both `float32` and `bfloat16`, Qwen2 and Llama-3) (`tputune/eval/parity.py`, `tests/test_phase1_model.py`)
-- [x] Greedy generation with static-shape pre-allocated KV cache (`tputune/eval/generation.py`)
+- [x] Implement the decoder (embedding, RMSNorm, RoPE with standard & Llama-3 scaling, GQA attention with segment-ID block masking, SwiGLU MLP, LM head) in JAX/Flax NNX (`tensora/model/`)
+- [x] Safetensors loader mapping HF names to JAX state dict, with both directory and in-memory PyTorch loader (`tensora/model/loader.py`)
+- [x] Parity tests: compare layer-by-layer intermediates and final logits with PyTorch reference (both `float32` and `bfloat16`, Qwen2 and Llama-3) (`tensora/eval/parity.py`, `tests/test_phase1_model.py`)
+- [x] Greedy generation with static-shape pre-allocated KV cache (`tensora/eval/generation.py`)
 - [x] Colab verification notebook (`notebooks/01_phase1_verification.ipynb`)
 - **Exit:** 8/8 unit and parity tests passing on Cloud TPU; real `Qwen/Qwen2.5-0.5B` achieves 99.92% cosine similarity across 24 layers against Hugging Face PyTorch; coherent greedy text generation verified.
 
 ### Phase 2: LoRA training core (Weeks 3 to 5) — [COMPLETED & TPU VERIFIED]
-- [x] LoRA module injection (`LoRALinear`, `LoRAParam`) with configurable rank, alpha, target modules; trainable vs frozen parameter partitioning (`tputune/lora/`)
-- [x] Data pipeline: tokenization, instruction formatting, completion-only loss masking (`-100`), first-fit sequence packing with segment IDs, fixed-shape batches (`tputune/data/`)
-- [x] Training step: `nnx.jit`, Optax AdamW with warmup/cosine schedule updating strictly `LoRAParam`, numerically stable masked cross-entropy (`tputune/train/`)
-- [x] Checkpointing and resume utilities (`tputune/train/checkpoint.py`)
+- [x] LoRA module injection (`LoRALinear`, `LoRAParam`) with configurable rank, alpha, target modules; trainable vs frozen parameter partitioning (`tensora/lora/`)
+- [x] Data pipeline: tokenization, instruction formatting, completion-only loss masking (`-100`), first-fit sequence packing with segment IDs, fixed-shape batches (`tensora/data/`)
+- [x] Training step: `nnx.jit`, Optax AdamW with warmup/cosine schedule updating strictly `LoRAParam`, numerically stable masked cross-entropy (`tensora/train/`)
+- [x] Checkpointing and resume utilities (`tensora/train/checkpoint.py`)
 - [x] Compile accounting: track compile duration vs steady-state step duration; verify zero recompilations across training steps
 - [x] Colab LoRA training demo notebook (`notebooks/02_phase2_lora_training.ipynb`)
 - **Exit:** 15/15 unit and integration tests passing on Cloud TPU. Live 20-step LoRA fine-tuning run on `Qwen/Qwen2.5-0.5B` converges from loss 2.15 -> 0.52, with 17.53s initial compile and **48.2ms avg steady-state step time** with zero recompilations!
 
 ### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [IN PROGRESS]
-- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tputune/lora/export.py`)
+- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py`)
 - [x] Import path: load PEFT adapter back into JAX model and continue training/inference
 - [ ] Load exported adapter in HF PEFT on GPU/CPU; verify logit parity with JAX
 ### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [COMPLETED & PARITY VERIFIED]
-- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tputune/lora/export.py` with dual-key `.weight` and `.default.weight` aliases)
+- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py` with dual-key `.weight` and `.default.weight` aliases)
 - [x] Import path: load PEFT adapter back into JAX model and continue training/inference (`load_peft_adapter` with resilient prefix and namespace resolution)
-- [x] Load exported adapter in HF PEFT on GPU/CPU; verify mathematical logit parity with JAX (`check_peft_parity` in `tputune/eval/parity.py`, verified across Qwen2 and Llama-3 in `tests/test_phase3_peft.py`, plus merged weight parity vs `peft_model.merge_and_unload()`)
+- [x] Load exported adapter in HF PEFT on GPU/CPU; verify mathematical logit parity with JAX (`check_peft_parity` in `tensora/eval/parity.py`, verified across Qwen2 and Llama-3 in `tests/test_phase3_peft.py`, plus merged weight parity vs `peft_model.merge_and_unload()`)
 - [x] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
 - [ ] Serve adapter in vLLM on GPU; run task eval through vLLM
 - [ ] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
@@ -176,7 +176,7 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 - **Exit:** a performance table showing what each change bought.
 
 ### Phase 7: Packaging, evaluation, writing (Weeks 12 to 13)
-- [ ] YAML config + CLI (`tputune train`, `tputune export`, `tputune eval`) and a small Python API
+- [ ] YAML config + CLI (`tensora train`, `tensora export`, `tensora eval`) and a small Python API
 - [ ] Colab/Kaggle notebook that fine-tunes the SQL adapter end to end
 - [ ] Unit and integration tests, CI, docs, README with honest limitations
 - [ ] Final benchmark runs, figures scripted from raw results
@@ -195,7 +195,7 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 
 ### Experiments
 1. **Correctness:** logit parity, loss-curve match vs PyTorch, adapter round-trip (JAX to PEFT to vLLM)
-2. **Quality:** task eval (e.g. SQL execution accuracy) for base vs fine-tuned, across tputune and baselines; same data and hyperparameters
+2. **Quality:** task eval (e.g. SQL execution accuracy) for base vs fine-tuned, across tensora and baselines; same data and hyperparameters
 3. **Memory:** peak HBM/VRAM vs sequence length, batch size, rank, precision (bf16, INT8, INT4)
 4. **Throughput:** tokens/s per chip; compare packed vs unpacked
 5. **Compilation:** number of compiles and time-to-first-step; effect of packing/bucketing on recompiles
@@ -214,7 +214,7 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 ## 7. Repository Layout
 
 ```
-tputune/
+tensora/
   model/          # decoder, RoPE, attention, weight loader
   lora/           # LoRA modules, injection, merge, PEFT export/import
   quant/          # INT8/INT4 quantization, dequant matmul, (optional) Pallas kernels
@@ -222,7 +222,7 @@ tputune/
   train/          # train step, optimizer, schedules, remat, checkpointing
   parallel/       # mesh and sharding utilities
   eval/           # task evals, generation, parity tests
-  cli/            # tputune command-line interface
+  cli/            # tensora command-line interface
   configs/
   notebooks/      # Colab/Kaggle demo
   tests/

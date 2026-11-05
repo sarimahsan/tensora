@@ -1,4 +1,4 @@
-﻿"""tputune: Memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU."""
+﻿"""tensora: Memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU."""
 
 import functools
 import jax

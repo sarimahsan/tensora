@@ -1,8 +1,8 @@
 ﻿# Phase 0 Research Survey: Landscape of TPU Fine-Tuning & Quantization
 
-**Project:** tputune  
+**Project:** tensora  
 **Date:** November 2026  
-**Goal:** Verify the claimed gap in the ecosystem, evaluate existing tools (Google-native, PyTorch/XLA, Keras, research frameworks), and crystallize tputune's precise positioning.
+**Goal:** Verify the claimed gap in the ecosystem, evaluate existing tools (Google-native, PyTorch/XLA, Keras, research frameworks), and crystallize tensora's precise positioning.
 
 ---
 
@@ -71,7 +71,7 @@ Developers attempting LoRA/QLoRA on TPUs today face four severe friction points:
 
 ## 3. Comprehensive Feature Comparison Matrix
 
-| Feature / Capability | PyTorch/XLA + PEFT | MaxText (Google) | Tunix + Qwix | KerasHub (Keras 3) | Levanter (Stanford) | **tputune (Target)** |
+| Feature / Capability | PyTorch/XLA + PEFT | MaxText (Google) | Tunix + Qwix | KerasHub (Keras 3) | Levanter (Stanford) | **tensora (Target)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Primary Backend** | PyTorch / XLA | JAX / Flax Linen | JAX / Flax NNX | Keras 3 (JAX) | JAX / Haliax / Equinox | **JAX (Flax NNX / pure JAX)** |
 | **Colab / Kaggle 1-Chip Usability** | ⚠️ Slow / OOM-prone | ❌ Complex / Pod-centric | ⚠️ Moderate | ✅ Good | ⚠️ Complex setup | **✅ First-class target** |
@@ -100,24 +100,24 @@ The survey reveals that while large-scale JAX frameworks (MaxText) and experimen
 
 ---
 
-## 5. tputune Strategic Positioning & The Four Core Pillars
+## 5. tensora Strategic Positioning & The Four Core Pillars
 
 To avoid overclaiming or duplicating Google’s work:
 
-* **What tputune is NOT:**
+* **What tensora is NOT:**
   * It is not "Unsloth for TPU" (Unsloth relies on proprietary/custom hand-tuned Triton GPU kernels).
   * It is not a competitor to MaxText for multi-thousand-node distributed pretraining.
-* **What tputune IS:**
+* **What tensora IS:**
   * **"A lean, recompile-free JAX LoRA/QLoRA engine for single and multi-chip TPUs that fits larger models in constrained HBM and exports production-ready PEFT adapters directly compatible with GPU inference stacks."**
 
 ### The Four Core Pillars:
 
 1. **Bulletproof "Colab TPU to GPU vLLM" Interoperability:**
-   A first-class, verified export pathway (`tputune export`) that produces standard Hugging Face PEFT format (`adapter_model.safetensors` + `adapter_config.json`). Adapters trained on TPU load seamlessly into GPU vLLM and Hugging Face `PeftModel` with zero manual tensor re-keying or conversion scripts.
+   A first-class, verified export pathway (`tensora export`) that produces standard Hugging Face PEFT format (`adapter_model.safetensors` + `adapter_config.json`). Adapters trained on TPU load seamlessly into GPU vLLM and Hugging Face `PeftModel` with zero manual tensor re-keying or conversion scripts.
 2. **INT8 Weight-Only as the "Memory Savior":**
    Given the 16 GB HBM limitation on single-chip TPU v5e, an INT8 weight-only frozen base model is the core enabler that allows 7B-class models to fit and train on one chip. INT8 is prioritized over experimental INT4 to deliver guaranteed memory savings and honest quality reporting.
 3. **Architecture-Agnostic Flexibility with Strict Parity:**
-   Unlike Tunix (which is heavily Gemma-centric), tputune natively targets popular community architectures (**Qwen2.5** and **Llama 3.2**), handling complex architectural details (Qwen's QKV biases, tied embeddings, custom RoPE frequencies) with verifiable logit parity against PyTorch reference implementations.
+   Unlike Tunix (which is heavily Gemma-centric), tensora natively targets popular community architectures (**Qwen2.5** and **Llama 3.2**), handling complex architectural details (Qwen's QKV biases, tied embeddings, custom RoPE frequencies) with verifiable logit parity against PyTorch reference implementations.
 4. **Empirical TPU Hardware Characterization:**
    Benchmarking the systolic array behavior of TPUs: evaluating how LoRA ranks ($r = 8, 16, 32, 64, 128, 256$) map onto physical MXU tile dimensions (128×128 on v5e, 256×256 on v6e), providing novel systems insights that GPU-centric tools cannot capture.
 

@@ -1,4 +1,4 @@
-﻿"""Safetensors and Hugging Face weight loader for tputune CausalLM."""
+﻿"""Safetensors and Hugging Face weight loader for tensora CausalLM."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tputune.model.config import ModelConfig
-from tputune.model.decoder import CausalLM
+from tensora.model.config import ModelConfig
+from tensora.model.decoder import CausalLM
 
 
 def _to_jax_array(tensor: Any, dtype: jnp.dtype) -> jax.Array:

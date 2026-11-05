@@ -11,9 +11,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tputune.model.config import MODEL_PRESETS, ModelConfig
-from tputune.model.decoder import CausalLM
-from tputune.model.loader import load_from_pytorch_model, load_hf_weights
+from tensora.model.config import MODEL_PRESETS, ModelConfig
+from tensora.model.decoder import CausalLM
+from tensora.model.loader import load_from_pytorch_model, load_hf_weights
 
 
 @dataclass
@@ -48,7 +48,7 @@ def _pt_to_np_f32(tensor: Any) -> np.ndarray:
     """Convert a PyTorch tensor (including bfloat16) to a float32 NumPy array."""
     import torch
 
-    from tputune import disable_torch_tpu
+    from tensora import disable_torch_tpu
 
     disable_torch_tpu()
     return tensor.detach().cpu().to(torch.float32).numpy()
@@ -179,10 +179,10 @@ def check_peft_parity(
     *,
     atol: float = 1e-4,
 ) -> ParityReport:
-    """Load an exported tputune adapter into Hugging Face `PeftModel` and verify logit parity vs JAX."""
+    """Load an exported tensora adapter into Hugging Face `PeftModel` and verify logit parity vs JAX."""
     import torch
     from peft import PeftModel
-    from tputune import disable_torch_tpu
+    from tensora import disable_torch_tpu
 
     disable_torch_tpu()
 
@@ -198,7 +198,7 @@ def build_hf_reference_model(config: ModelConfig, torch_dtype: Any = None) -> An
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
-    from tputune import disable_torch_tpu
+    from tensora import disable_torch_tpu
 
     disable_torch_tpu()
 
@@ -247,7 +247,7 @@ def build_hf_reference_model(config: ModelConfig, torch_dtype: Any = None) -> An
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Verify logit & layer-by-layer parity between tputune JAX and Hugging Face PyTorch."
+        description="Verify logit & layer-by-layer parity between tensora JAX and Hugging Face PyTorch."
     )
     parser.add_argument(
         "--model",

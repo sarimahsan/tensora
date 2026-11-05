@@ -9,8 +9,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 
-from tputune.model.config import ModelConfig
-from tputune.model.rope import apply_rotary_pos_emb
+from tensora.model.config import ModelConfig
+from tensora.model.rope import apply_rotary_pos_emb
 
 
 class LayerKVCache(NamedTuple):

@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tputune"
+name = "tensora"
 version = "0.1.0"
 description = "A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export."
 readme = "README.md"
@@ -32,10 +32,10 @@ tpu = [
 ]
 
 [project.scripts]
-tputune = "tputune.cli.main:main"
+tensora = "tensora.cli.main:main"
 
 [tool.setuptools.packages.find]
-include = ["tputune*"]
+include = ["tensora*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

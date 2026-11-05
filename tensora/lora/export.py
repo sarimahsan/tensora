@@ -11,9 +11,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tputune.lora.inject import LoRAConfig, inject_lora
-from tputune.lora.layer import LoRALinear
-from tputune.model.decoder import CausalLM
+from tensora.lora.inject import LoRAConfig, inject_lora
+from tensora.lora.layer import LoRALinear
+from tensora.model.decoder import CausalLM
 
 
 def export_peft_adapter(

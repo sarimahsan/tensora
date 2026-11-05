@@ -11,10 +11,10 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from tputune.data.packer import PackedBatch
-from tputune.lora.layer import LoRAParam
-from tputune.model.decoder import CausalLM
-from tputune.train.loss import compute_masked_cross_entropy
+from tensora.data.packer import PackedBatch
+from tensora.lora.layer import LoRAParam
+from tensora.model.decoder import CausalLM
+from tensora.train.loss import compute_masked_cross_entropy
 
 
 @dataclass
@@ -70,7 +70,7 @@ def compute_loss(
 
 
 class Trainer:
-    """tputune LoRA Trainer with compile accounting and step timing."""
+    """tensora LoRA Trainer with compile accounting and step timing."""
 
     def __init__(
         self,
