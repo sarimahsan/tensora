@@ -131,6 +131,12 @@ def quantize_model_int8(
                     setattr(layer.mlp, proj, QuantizedLinear(mod, compute_dtype=compute_dtype))
                     quantized.append(f"layers.{i}.mlp.{proj}")
 
+    # 3. Optional lm_head (if untied and explicitly targeted)
+    if "lm_head" in target_modules and hasattr(model, "lm_head") and model.lm_head is not None:
+        if isinstance(model.lm_head, nnx.Linear) and not isinstance(model.lm_head, QuantizedLinear):
+            model.lm_head = QuantizedLinear(model.lm_head, compute_dtype=compute_dtype)
+            quantized.append("lm_head")
+
     return quantized
 
 
@@ -163,3 +169,4 @@ __all__ = [
     "quantize_model_int8",
     "quantize_weight_int8",
 ]
+
