@@ -1,13 +1,13 @@
-﻿"""tensora LoRA module: low-rank adaptation layers, injection, and PEFT export."""
+﻿"""tputune LoRA module: low-rank adaptation layers, injection, and PEFT export."""
 
-from tensora.lora.export import export_peft_adapter, load_peft_adapter
-from tensora.lora.inject import (
+from tputune.lora.export import export_peft_adapter, load_peft_adapter
+from tputune.lora.inject import (
     LoRAConfig,
     count_lora_parameters,
     inject_lora,
     merge_lora_weights,
 )
-from tensora.lora.layer import LoRALinear
+from tputune.lora.layer import LoRALinear
 
 __all__ = [
     "LoRAConfig",

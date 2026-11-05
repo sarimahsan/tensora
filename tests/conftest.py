@@ -1,4 +1,4 @@
-﻿"""Pytest configuration and environment shims for tensora."""
+﻿"""Pytest configuration and environment shims for tputune."""
 
 import functools
 import jax

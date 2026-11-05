@@ -1,11 +1,11 @@
-﻿"""tensora data package: sequence packing, batching, and dataset templating."""
+﻿"""tputune data package: sequence packing, batching, and dataset templating."""
 
-from tensora.data.dataset import (
+from tputune.data.dataset import (
     format_instruction_prompt,
     get_demo_sql_dataset,
     tokenize_pairs,
 )
-from tensora.data.packer import (
+from tputune.data.packer import (
     PackedBatch,
     TokenizedExample,
     create_packed_batches,

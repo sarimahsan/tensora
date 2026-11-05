@@ -1,14 +1,14 @@
-﻿"""tensora model package: Llama & Qwen2.5 decoder, RoPE, attention, and safetensors loader."""
+﻿"""tputune model package: Llama & Qwen2.5 decoder, RoPE, attention, and safetensors loader."""
 
-from tensora.model.attention import (
+from tputune.model.attention import (
     GroupedQueryAttention,
     LayerKVCache,
     build_attention_mask,
     repeat_kv,
 )
-from tensora.model.config import MODEL_PRESETS, ModelConfig
-from tensora.model.decoder import CausalLM, DecoderLayer, RMSNorm, SwiGLUMLP
-from tensora.model.loader import (
+from tputune.model.config import MODEL_PRESETS, ModelConfig
+from tputune.model.decoder import CausalLM, DecoderLayer, RMSNorm, SwiGLUMLP
+from tputune.model.loader import (
     export_hf_state_dict,
     load_from_pytorch_model,
     load_hf_state_dict,
@@ -16,7 +16,7 @@ from tensora.model.loader import (
     load_safetensors_dir,
     save_hf_safetensors,
 )
-from tensora.model.rope import (
+from tputune.model.rope import (
     apply_rotary_pos_emb,
     build_segment_position_ids,
     compute_inv_freq,

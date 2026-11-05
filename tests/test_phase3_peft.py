@@ -1,4 +1,4 @@
-"""Phase 3 tests: Cross-framework HF PEFT export, loading, and mathematical logit parity vs PyTorch."""
+﻿"""Phase 3 tests: Cross-framework HF PEFT export, loading, and mathematical logit parity vs PyTorch."""
 
 from __future__ import annotations
 
@@ -11,19 +11,19 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tensora import disable_torch_tpu
-from tensora.data.packer import TokenizedExample, create_packed_batches
-from tensora.eval.parity import (
+from tputune import disable_torch_tpu
+from tputune.data.packer import TokenizedExample, create_packed_batches
+from tputune.eval.parity import (
     build_hf_reference_model,
     check_logit_parity,
     check_peft_parity,
 )
-from tensora.lora.export import export_peft_adapter, load_peft_adapter
-from tensora.lora.inject import LoRAConfig, inject_lora, merge_lora_weights
-from tensora.model.config import MODEL_PRESETS
-from tensora.model.decoder import CausalLM
-from tensora.model.loader import load_from_pytorch_model
-from tensora.train.trainer import Trainer, TrainingConfig
+from tputune.lora.export import export_peft_adapter, load_peft_adapter
+from tputune.lora.inject import LoRAConfig, inject_lora, merge_lora_weights
+from tputune.model.config import MODEL_PRESETS
+from tputune.model.decoder import CausalLM
+from tputune.model.loader import load_from_pytorch_model
+from tputune.train.trainer import Trainer, TrainingConfig
 
 
 def test_peft_adapter_files_and_schema(tmp_path: Path) -> None:
@@ -64,7 +64,7 @@ def test_peft_adapter_files_and_schema(tmp_path: Path) -> None:
 def test_peft_pytorch_cross_framework_logit_parity(
     tmp_path: Path, preset_name: str, dtype_name: str, atol: float
 ) -> None:
-    """An adapter trained/exported from Tensora JAX must produce identical logits in PyTorch PeftModel."""
+    """An adapter trained/exported from tputune JAX must produce identical logits in PyTorch PeftModel."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     pytest.importorskip("peft")
@@ -91,7 +91,7 @@ def test_peft_pytorch_cross_framework_logit_parity(
     trainer = Trainer(jax_model, TrainingConfig(learning_rate=1e-2, total_steps=5))
     trainer.train_step(batch)
 
-    # 4. Export Tensora adapter to disk
+    # 4. Export tputune adapter to disk
     adapter_dir = tmp_path / f"adapter_{preset_name}_{dtype_name}"
     export_peft_adapter(jax_model, lora_cfg, adapter_dir)
 
@@ -107,7 +107,7 @@ def test_peft_pytorch_cross_framework_logit_parity(
         assert report.cosine_similarity > 0.99999
 
 
-def test_peft_merge_and_unload_matches_tensora_merge(tmp_path: Path) -> None:
+def test_peft_merge_and_unload_matches_tputune_merge(tmp_path: Path) -> None:
     """Merging LoRA in JAX must match PeftModel.merge_and_unload() in PyTorch."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")

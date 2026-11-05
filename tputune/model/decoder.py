@@ -6,9 +6,9 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 
-from tensora.model.attention import GroupedQueryAttention, LayerKVCache
-from tensora.model.config import ModelConfig
-from tensora.model.rope import (
+from tputune.model.attention import GroupedQueryAttention, LayerKVCache
+from tputune.model.config import ModelConfig
+from tputune.model.rope import (
     build_segment_position_ids,
     compute_inv_freq,
     compute_rope_cos_sin,

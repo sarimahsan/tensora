@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from tensora.data.packer import TokenizedExample, create_packed_batches, PackedBatch
+from tputune.data.packer import TokenizedExample, create_packed_batches, PackedBatch
 
 
 def format_instruction_prompt(

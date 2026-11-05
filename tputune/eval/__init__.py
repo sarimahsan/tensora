@@ -1,7 +1,7 @@
-"""Evaluation, generation, and PyTorch parity verification utilities."""
+﻿"""Evaluation, generation, and PyTorch parity verification utilities."""
 
-from tensora.eval.generation import generate_greedy, generate_text, init_kv_caches
-from tensora.eval.parity import (
+from tputune.eval.generation import generate_greedy, generate_text, init_kv_caches
+from tputune.eval.parity import (
     ParityReport,
     build_hf_reference_model,
     check_layerwise_parity,

@@ -1,4 +1,4 @@
-"""Hugging Face PEFT-compatible adapter export and import."""
+﻿"""Hugging Face PEFT-compatible adapter export and import."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tensora.lora.inject import LoRAConfig, inject_lora
-from tensora.lora.layer import LoRALinear
-from tensora.model.decoder import CausalLM
+from tputune.lora.inject import LoRAConfig, inject_lora
+from tputune.lora.layer import LoRALinear
+from tputune.model.decoder import CausalLM
 
 
 def export_peft_adapter(
