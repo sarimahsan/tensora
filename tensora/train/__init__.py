@@ -1,4 +1,4 @@
-﻿"""tensora training package: trainer, optimizer, loss, and checkpointing."""
+"""tensora training package: trainer, optimizer, loss, and checkpointing."""
 
 from tensora.train.checkpoint import load_checkpoint, save_checkpoint
 from tensora.train.loss import compute_masked_cross_entropy

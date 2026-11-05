@@ -1,4 +1,4 @@
-﻿"""Transformer Decoder (RMSNorm, SwiGLU MLP, DecoderLayer, CausalLM) in Flax NNX."""
+"""Transformer Decoder (RMSNorm, SwiGLU MLP, DecoderLayer, CausalLM) in Flax NNX."""
 
 from __future__ import annotations
 

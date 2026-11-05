@@ -1,4 +1,4 @@
-﻿# tensora
+# tensora
 
 **A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
 

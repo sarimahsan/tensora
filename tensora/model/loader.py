@@ -1,4 +1,4 @@
-﻿"""Safetensors and Hugging Face weight loader for tensora CausalLM."""
+"""Safetensors and Hugging Face weight loader for tensora CausalLM."""
 
 from __future__ import annotations
 

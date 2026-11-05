@@ -1,4 +1,4 @@
-﻿"""LoRA trainer for TPU with Optax AdamW, warmup schedule, and compile tracking."""
+"""LoRA trainer for TPU with Optax AdamW, warmup schedule, and compile tracking."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-﻿"""LoRA configuration and injection utilities for CausalLM."""
+"""LoRA configuration and injection utilities for CausalLM."""
 
 from __future__ import annotations
 

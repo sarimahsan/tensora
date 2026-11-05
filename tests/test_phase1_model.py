@@ -1,4 +1,4 @@
-﻿"""Phase 1 unit and parity tests: RoPE, GQA, segment isolation, safetensors, KV cache, and HF parity."""
+"""Phase 1 unit and parity tests: RoPE, GQA, segment isolation, safetensors, KV cache, and HF parity."""
 
 from __future__ import annotations
 

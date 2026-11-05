@@ -1,4 +1,4 @@
-﻿"""Lightweight LoRA checkpointing and resume utilities."""
+"""Lightweight LoRA checkpointing and resume utilities."""
 
 from __future__ import annotations
 

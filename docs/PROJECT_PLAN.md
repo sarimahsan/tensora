@@ -1,4 +1,4 @@
-﻿# tensora: Project Plan
+# tensora: Project Plan
 
 **A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export.**
 

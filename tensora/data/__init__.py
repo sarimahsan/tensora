@@ -1,4 +1,4 @@
-﻿"""tensora data package: sequence packing, batching, and dataset templating."""
+"""tensora data package: sequence packing, batching, and dataset templating."""
 
 from tensora.data.dataset import (
     format_instruction_prompt,

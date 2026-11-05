@@ -1,4 +1,4 @@
-﻿"""Hugging Face PEFT-compatible adapter export and import."""
+"""Hugging Face PEFT-compatible adapter export and import."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-﻿"""tensora LoRA module: low-rank adaptation layers, injection, and PEFT export."""
+"""tensora LoRA module: low-rank adaptation layers, injection, and PEFT export."""
 
 from tensora.lora.export import export_peft_adapter, load_peft_adapter
 from tensora.lora.inject import (

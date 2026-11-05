@@ -1,4 +1,4 @@
-﻿"""Logit and layer-by-layer parity verification against Hugging Face PyTorch reference."""
+"""Logit and layer-by-layer parity verification against Hugging Face PyTorch reference."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-﻿"""Dataset loading, templating, and tokenization utilities."""
+"""Dataset loading, templating, and tokenization utilities."""
 
 from __future__ import annotations
 

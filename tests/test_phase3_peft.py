@@ -1,4 +1,4 @@
-﻿"""Phase 3 tests: Cross-framework HF PEFT export, loading, and mathematical logit parity vs PyTorch."""
+"""Phase 3 tests: Cross-framework HF PEFT export, loading, and mathematical logit parity vs PyTorch."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-﻿"""tensora model package: Llama & Qwen2.5 decoder, RoPE, attention, and safetensors loader."""
+"""tensora model package: Llama & Qwen2.5 decoder, RoPE, attention, and safetensors loader."""
 
 from tensora.model.attention import (
     GroupedQueryAttention,

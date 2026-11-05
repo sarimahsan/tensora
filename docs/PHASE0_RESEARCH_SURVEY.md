@@ -1,4 +1,4 @@
-﻿# Phase 0 Research Survey: Landscape of TPU Fine-Tuning & Quantization
+# Phase 0 Research Survey: Landscape of TPU Fine-Tuning & Quantization
 
 **Project:** tensora  
 **Date:** November 2026  

@@ -1,4 +1,4 @@
-﻿"""Evaluation, generation, and PyTorch parity verification utilities."""
+"""Evaluation, generation, and PyTorch parity verification utilities."""
 
 from tensora.eval.generation import generate_greedy, generate_text, init_kv_caches
 from tensora.eval.parity import (

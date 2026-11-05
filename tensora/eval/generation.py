@@ -1,4 +1,4 @@
-﻿"""Greedy autoregressive generation with static-shape KV caching."""
+"""Greedy autoregressive generation with static-shape KV caching."""
 
 from __future__ import annotations
 

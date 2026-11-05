@@ -1,4 +1,4 @@
-﻿"""Phase 2 unit and integration tests: LoRA injection, sequence packing, training step, and compile accounting."""
+"""Phase 2 unit and integration tests: LoRA injection, sequence packing, training step, and compile accounting."""
 
 from __future__ import annotations
 

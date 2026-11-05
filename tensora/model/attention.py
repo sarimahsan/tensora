@@ -1,4 +1,4 @@
-﻿"""Grouped-Query Attention (GQA) with causal & segment-ID masks and static KV cache."""
+"""Grouped-Query Attention (GQA) with causal & segment-ID masks and static KV cache."""
 
 from __future__ import annotations
 
