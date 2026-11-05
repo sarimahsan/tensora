@@ -149,3 +149,4 @@ def test_peft_merge_and_unload_matches_tensora_merge(tmp_path: Path) -> None:
     report = check_logit_parity(jax_model, pt_merged, input_ids, atol=5e-3)
     assert report.passed, report.format_summary()
     assert report.top1_agreement == 1.0
+
