@@ -14,6 +14,7 @@ from tensora.model.loader import (
     load_hf_state_dict,
     load_hf_weights,
     load_safetensors_dir,
+    load_safetensors_weights,
     save_hf_safetensors,
 )
 from tensora.model.rope import (
@@ -43,6 +44,7 @@ __all__ = [
     "load_hf_state_dict",
     "load_hf_weights",
     "load_safetensors_dir",
+    "load_safetensors_weights",
     "repeat_kv",
     "rotate_half",
     "save_hf_safetensors",
