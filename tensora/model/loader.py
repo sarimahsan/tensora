@@ -236,3 +236,44 @@ def load_from_pytorch_model(
     load_hf_state_dict(jax_model, pt_state, strict=strict)
     return jax_model
 
+
+def load_safetensors_weights(
+    target: CausalLM | str | Path,
+    source: str | Path | None = None,
+    *,
+    dtype: jnp.dtype = jnp.bfloat16,
+    param_dtype: jnp.dtype = jnp.bfloat16,
+    strict: bool = True,
+) -> CausalLM:
+    """Load weights from local path or Hugging Face Hub, either into an existing model or creating one."""
+    if isinstance(target, CausalLM):
+        if source is None:
+            raise ValueError("Expected weight path or model ID when target is a CausalLM.")
+        path = Path(source)
+        if not path.exists():
+            from huggingface_hub import snapshot_download
+
+            local_dir = snapshot_download(
+                repo_id=str(source),
+                allow_patterns=["*.json", "*.safetensors"],
+            )
+            path = Path(local_dir)
+        tensors = load_safetensors_dir(path)
+        load_hf_state_dict(target, tensors, strict=strict)
+        return target
+    else:
+        return load_hf_weights(target, dtype=dtype, param_dtype=param_dtype, strict=strict)
+
+
+__all__ = [
+    "export_hf_state_dict",
+    "load_from_pytorch_model",
+    "load_hf_state_dict",
+    "load_hf_weights",
+    "load_safetensors_dir",
+    "load_safetensors_weights",
+    "save_hf_safetensors",
+]
+
+
+

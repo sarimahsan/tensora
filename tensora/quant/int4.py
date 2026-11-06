@@ -367,3 +367,4 @@ __all__ = [
     "quantize_model_int4",
     "quantize_weight_int4",
 ]
+
