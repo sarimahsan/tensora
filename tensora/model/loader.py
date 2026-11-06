@@ -160,8 +160,8 @@ def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
     return state_dict
 
 
-def load_safetensors_dir(model_dir: str | Path) -> dict[str, jax.Array]:
-    """Read single or sharded .safetensors files from a directory into JAX arrays."""
+def load_safetensors_dir(model_dir: str | Path) -> dict[str, Any]:
+    """Read single or sharded .safetensors files from a directory into host memory tensors."""
     from safetensors import safe_open
 
     path = Path(model_dir)
@@ -181,11 +181,12 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, jax.Array]:
             if not files:
                 raise FileNotFoundError(f"No .safetensors files found in {path}")
 
-    tensors: dict[str, jax.Array] = {}
+    tensors: dict[str, Any] = {}
     for file_path in files:
         with safe_open(str(file_path), framework="numpy") as f:
             for key in f.keys():
-                tensors[key] = jnp.asarray(f.get_tensor(key))
+                # Keep as numpy array in host CPU RAM; converted to JAX on-demand in load_hf_state_dict
+                tensors[key] = f.get_tensor(key)
     return tensors
 
 

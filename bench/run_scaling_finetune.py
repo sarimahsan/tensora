@@ -19,6 +19,12 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from typing import Any
+
+# Ensure repository root is on sys.path so tensora is always importable
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import jax
 import jax.numpy as jnp
