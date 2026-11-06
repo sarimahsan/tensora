@@ -128,7 +128,9 @@ def run_scaling_experiment(
     )
     inject_lora(model, lora_cfg)
     lora_counts = count_lora_parameters(model)
-    print(f"Trainable LoRA Parameters: {lora_counts['trainable']:,} ({lora_counts['percent_trainable']:.3f}%)")
+    trainable_p = lora_counts.get("trainable", lora_counts.get("trainable_params", 0))
+    percent_p = lora_counts.get("percent_trainable", lora_counts.get("trainable_percent", 0.0))
+    print(f"Trainable LoRA Parameters: {trainable_p:,} ({percent_p:.3f}%)")
 
     # 3. Apply Quantization if requested
     if precision.lower() == "int8":

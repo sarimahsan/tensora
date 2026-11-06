@@ -113,9 +113,15 @@ def count_lora_parameters(model: CausalLM) -> dict[str, int | float]:
 
     return {
         "trainable_params": trainable_count,
+        "trainable": trainable_count,
         "frozen_params": frozen_count,
+        "frozen": frozen_count,
         "total_params": total_count,
+        "total": total_count,
         "trainable_percent": (
+            (trainable_count / total_count * 100.0) if total_count > 0 else 0.0
+        ),
+        "percent_trainable": (
             (trainable_count / total_count * 100.0) if total_count > 0 else 0.0
         ),
     }
