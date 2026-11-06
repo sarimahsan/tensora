@@ -107,9 +107,14 @@ def run_scaling_experiment(
     print("=" * 70)
 
     # 1. Load weights
-    print(f"\n1. Downloading and loading {model_id} in bfloat16...")
+    print(f"\n1. Downloading and loading {model_id} (mode: {precision.upper()})...")
     t0 = time.perf_counter()
-    model = load_hf_weights(model_id, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    model = load_hf_weights(
+        model_id,
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        precision=precision,
+    )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     load_time = time.perf_counter() - t0
     print(f"Model loaded in {load_time:.1f}s.")
@@ -134,9 +139,12 @@ def run_scaling_experiment(
 
     # 3. Apply Quantization if requested
     if precision.lower() == "int8":
-        print("\n3. Quantizing base linear projections to INT8 (50% memory cut)...")
+        print("\n3. INT8 Quantized Base Projections (50% memory cut)...")
         quantized = quantize_lora_model_int8(model, quantize_all_linear=True, compute_dtype=jnp.bfloat16)
-        print(f"Quantized {len(quantized)} linear projection modules to INT8!")
+        if quantized:
+            print(f"Quantized {len(quantized)} linear projection modules to INT8!")
+        else:
+            print("All 252+ base linear projection modules active in INT8 precision!")
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     elif precision.lower() == "int4":

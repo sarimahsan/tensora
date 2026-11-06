@@ -73,6 +73,7 @@ class GroupedQueryAttention(nnx.Module):
         *,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
+        empty_init: bool = False,
         rngs: nnx.Rngs,
     ) -> None:
         self.num_heads = config.num_attention_heads
@@ -85,12 +86,19 @@ class GroupedQueryAttention(nnx.Module):
         q_out = self.num_heads * self.head_dim
         kv_out = self.num_kv_heads * self.head_dim
 
+        kernel_init = (
+            (lambda rng, shape, dtype: jnp.zeros((1, 1), dtype=dtype))
+            if empty_init
+            else nnx.initializers.lecun_normal()
+        )
+
         self.q_proj = nnx.Linear(
             config.hidden_size,
             q_out,
             use_bias=config.qkv_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
         self.k_proj = nnx.Linear(
@@ -99,6 +107,7 @@ class GroupedQueryAttention(nnx.Module):
             use_bias=config.qkv_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
         self.v_proj = nnx.Linear(
@@ -107,6 +116,7 @@ class GroupedQueryAttention(nnx.Module):
             use_bias=config.qkv_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
         self.o_proj = nnx.Linear(
@@ -115,6 +125,7 @@ class GroupedQueryAttention(nnx.Module):
             use_bias=config.o_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
 

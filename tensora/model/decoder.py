@@ -45,14 +45,21 @@ class SwiGLUMLP(nnx.Module):
         *,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
+        empty_init: bool = False,
         rngs: nnx.Rngs,
     ) -> None:
+        kernel_init = (
+            (lambda rng, shape, dtype: jnp.zeros((1, 1), dtype=dtype))
+            if empty_init
+            else nnx.initializers.lecun_normal()
+        )
         self.gate_proj = nnx.Linear(
             config.hidden_size,
             config.intermediate_size,
             use_bias=config.mlp_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
         self.up_proj = nnx.Linear(
@@ -61,6 +68,7 @@ class SwiGLUMLP(nnx.Module):
             use_bias=config.mlp_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
         self.down_proj = nnx.Linear(
@@ -69,6 +77,7 @@ class SwiGLUMLP(nnx.Module):
             use_bias=config.mlp_bias,
             dtype=dtype,
             param_dtype=param_dtype,
+            kernel_init=kernel_init,
             rngs=rngs,
         )
 
@@ -87,18 +96,21 @@ class DecoderLayer(nnx.Module):
         *,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
+        empty_init: bool = False,
         rngs: nnx.Rngs,
     ) -> None:
         self.input_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, param_dtype=param_dtype
         )
         self.self_attn = GroupedQueryAttention(
-            config, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            config, dtype=dtype, param_dtype=param_dtype, empty_init=empty_init, rngs=rngs
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, param_dtype=param_dtype
         )
-        self.mlp = SwiGLUMLP(config, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.mlp = SwiGLUMLP(
+            config, dtype=dtype, param_dtype=param_dtype, empty_init=empty_init, rngs=rngs
+        )
 
     def __call__(
         self,
@@ -138,6 +150,7 @@ class CausalLM(nnx.Module):
         *,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
+        empty_init: bool = False,
         rngs: nnx.Rngs | None = None,
     ) -> None:
         if rngs is None:
@@ -146,15 +159,27 @@ class CausalLM(nnx.Module):
         self.dtype = dtype
         self.param_dtype = param_dtype
 
+        embed_init = (
+            (lambda rng, shape, dtype: jnp.zeros((1, 1), dtype=dtype))
+            if empty_init
+            else nnx.initializers.normal(stddev=0.02)
+        )
         self.embed_tokens = nnx.Embed(
             num_embeddings=config.vocab_size,
             features=config.hidden_size,
             dtype=dtype,
             param_dtype=param_dtype,
+            embedding_init=embed_init,
             rngs=rngs,
         )
         self.layers = [
-            DecoderLayer(config, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+            DecoderLayer(
+                config,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                empty_init=empty_init,
+                rngs=rngs,
+            )
             for _ in range(config.num_hidden_layers)
         ]
         self.norm = RMSNorm(
@@ -164,12 +189,18 @@ class CausalLM(nnx.Module):
         if config.tie_word_embeddings:
             self.lm_head = None
         else:
+            kernel_init = (
+                (lambda rng, shape, dtype: jnp.zeros((1, 1), dtype=dtype))
+                if empty_init
+                else nnx.initializers.lecun_normal()
+            )
             self.lm_head = nnx.Linear(
                 config.hidden_size,
                 config.vocab_size,
                 use_bias=False,
                 dtype=dtype,
                 param_dtype=param_dtype,
+                kernel_init=kernel_init,
                 rngs=rngs,
             )
 

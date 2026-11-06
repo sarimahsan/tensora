@@ -42,7 +42,14 @@ class LoRALinear(nnx.Module):
         self.lora_dropout_rate = lora_dropout
         self.adapter_dtype = adapter_dtype
 
-        in_features, out_features = base_linear.kernel.shape
+        if hasattr(base_linear, "in_features") and hasattr(base_linear, "out_features"):
+            in_features, out_features = int(base_linear.in_features), int(base_linear.out_features)
+        elif hasattr(base_linear, "kernel"):
+            in_features, out_features = base_linear.kernel.shape
+        elif hasattr(base_linear, "qweight"):
+            in_features, out_features = base_linear.qweight.shape
+        else:
+            raise AttributeError(f"Cannot resolve in/out features for {type(base_linear)}")
         self.in_features = in_features
         self.out_features = out_features
 

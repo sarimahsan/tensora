@@ -54,27 +54,73 @@ class QuantizedLinear(nnx.Module):
 
     def __init__(
         self,
-        base_linear: nnx.Linear,
+        base_linear: nnx.Linear | None = None,
         *,
+        qweight: jax.Array | None = None,
+        scale: jax.Array | None = None,
+        bias: jax.Array | None = None,
+        in_features: int | None = None,
+        out_features: int | None = None,
         compute_dtype: jnp.dtype = jnp.bfloat16,
     ) -> None:
         self.compute_dtype = compute_dtype
-        kernel = base_linear.kernel.value
-        in_features, out_features = kernel.shape
-        self.in_features = in_features
-        self.out_features = out_features
 
-        # Quantize kernel to int8
-        qweight, scale = quantize_weight_int8(kernel, axis=0)
-
-        # Store as frozen parameters (no gradients)
-        self.qweight = nnx.Param(qweight)
-        self.scale = nnx.Param(scale)
-
-        if base_linear.bias is not None:
-            self.bias = nnx.Param(base_linear.bias.value.astype(compute_dtype))
+        if base_linear is not None:
+            kernel = base_linear.kernel.value
+            in_f, out_f = kernel.shape
+            self.in_features = in_f
+            self.out_features = out_f
+            qw, sc = quantize_weight_int8(kernel, axis=0)
+            self.qweight = nnx.Param(qw)
+            self.scale = nnx.Param(sc)
+            if base_linear.bias is not None:
+                self.bias = nnx.Param(base_linear.bias.value.astype(compute_dtype))
+            else:
+                self.bias = None
+        elif qweight is not None and scale is not None:
+            self.in_features = in_features or qweight.shape[0]
+            self.out_features = out_features or qweight.shape[1]
+            self.qweight = nnx.Param(qweight)
+            self.scale = nnx.Param(scale)
+            self.bias = nnx.Param(bias.astype(compute_dtype)) if bias is not None else None
         else:
-            self.bias = None
+            raise ValueError("Either base_linear or (qweight, scale) must be provided.")
+
+    @property
+    def kernel(self) -> nnx.Param:
+        """Alias so modules expecting .kernel (e.g. parameter inspection) resolve to .qweight."""
+        return self.qweight
+
+    @classmethod
+    def from_kernel(
+        cls,
+        kernel: jax.Array | np.ndarray,
+        bias: jax.Array | np.ndarray | None = None,
+        compute_dtype: jnp.dtype = jnp.bfloat16,
+    ) -> QuantizedLinear:
+        """Construct QuantizedLinear directly from an unquantized kernel, performing quantization on-the-fly."""
+        if isinstance(kernel, np.ndarray):
+            # Quantize in host CPU memory with numpy to minimize TPU HBM transfer
+            w_f32 = kernel.astype(np.float32)
+            max_val = np.max(np.abs(w_f32), axis=0, keepdims=True)
+            scale_np = np.maximum(max_val / 127.0, 1e-8)
+            qweight_np = np.clip(np.round(w_f32 / scale_np), -128, 127).astype(np.int8)
+            qweight = jnp.asarray(qweight_np)
+            scale = jnp.asarray(scale_np, dtype=compute_dtype)
+            bias_jax = jnp.asarray(bias, dtype=compute_dtype) if bias is not None else None
+        else:
+            qweight, scale = quantize_weight_int8(kernel, axis=0)
+            bias_jax = bias.astype(compute_dtype) if bias is not None else None
+
+        return cls(
+            base_linear=None,
+            qweight=qweight,
+            scale=scale,
+            bias=bias_jax,
+            in_features=int(qweight.shape[0]),
+            out_features=int(qweight.shape[1]),
+            compute_dtype=compute_dtype,
+        )
 
     def __call__(self, x: jax.Array) -> jax.Array:
         target_dtype = x.dtype
