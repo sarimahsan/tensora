@@ -39,3 +39,7 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 
+# Local progress and notes
+docs/PROJECT_PROGRESS_AND_RESULTS.md
+
+

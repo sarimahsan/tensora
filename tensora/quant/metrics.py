@@ -23,16 +23,32 @@ def measure_model_memory(model: CausalLM) -> dict[str, Any]:
         if hasattr(leaf, "size") and hasattr(leaf, "dtype"):
             dtype_str = str(leaf.dtype)
             n_elems = int(leaf.size)
-            itemsize = int(leaf.itemsize) if hasattr(leaf, "itemsize") else (
-                1 if "int8" in dtype_str else (2 if "16" in dtype_str else 4)
-            )
+
+            if "uint8" in dtype_str:
+                # uint8 represents packed 4-bit weights (2 params per byte)
+                itemsize = 1
+                n_params = n_elems * 2
+                label_str = "uint8 (int4/nf4)"
+            elif "int8" in dtype_str:
+                itemsize = 1
+                n_params = n_elems
+                label_str = dtype_str
+            elif "16" in dtype_str:
+                itemsize = 2
+                n_params = n_elems
+                label_str = dtype_str
+            else:
+                itemsize = 4
+                n_params = n_elems
+                label_str = dtype_str
+
             n_bytes = n_elems * itemsize
 
-            total_params += n_elems
+            total_params += n_params
             total_bytes += n_bytes
 
-            bytes_by_dtype[dtype_str] = bytes_by_dtype.get(dtype_str, 0) + n_bytes
-            params_by_dtype[dtype_str] = params_by_dtype.get(dtype_str, 0) + n_elems
+            bytes_by_dtype[label_str] = bytes_by_dtype.get(label_str, 0) + n_bytes
+            params_by_dtype[label_str] = params_by_dtype.get(label_str, 0) + n_params
 
     total_mb = total_bytes / (1024.0 * 1024.0)
     # Hypothetical 16-bit unquantized footprint
