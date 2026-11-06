@@ -79,3 +79,48 @@ def get_demo_sql_dataset() -> list[tuple[str, str]]:
         ),
     ]
 
+
+def load_sql_dataset(
+    max_samples: int = 1000,
+    dataset_name: str = "b-mc2/sql-create-context",
+) -> list[tuple[str, str]]:
+    """Load real instruction-tuning Text-to-SQL prompt-completion pairs.
+
+    Streams from Hugging Face `datasets` if available, otherwise falls back
+    to `get_demo_sql_dataset`.
+    """
+    try:
+        from datasets import load_dataset
+
+        ds = load_dataset(dataset_name, split="train", streaming=True)
+        pairs: list[tuple[str, str]] = []
+        for i, row in enumerate(ds):
+            if i >= max_samples:
+                break
+            # Format according to sql-create-context fields
+            question = row.get("question", row.get("instruction", ""))
+            context = row.get("context", row.get("input", ""))
+            answer = row.get("answer", row.get("response", ""))
+            prompt = format_instruction_prompt(question, context)
+            pairs.append((prompt, answer))
+        if pairs:
+            return pairs
+    except Exception as e:
+        print(f"[Notice] Could not stream from '{dataset_name}' ({e}); using expanded demo dataset.")
+
+    # Fallback: repeat demo dataset to requested sample count
+    base = get_demo_sql_dataset()
+    expanded = []
+    while len(expanded) < max_samples:
+        expanded.extend(base)
+    return expanded[:max_samples]
+
+
+__all__ = [
+    "format_instruction_prompt",
+    "get_demo_sql_dataset",
+    "load_sql_dataset",
+    "tokenize_pairs",
+]
+
+

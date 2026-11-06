@@ -47,7 +47,9 @@ def load_hf_state_dict(
         if key not in state_dict:
             raise KeyError(f"Missing expected Hugging Face weight key: '{key}'")
         used_keys.add(key)
-        return _to_jax_array(state_dict[key], target_dtype)
+        # Pop from mutable dict to immediately reclaim host RAM when loading 3B-7B models
+        val = state_dict.pop(key) if isinstance(state_dict, dict) else state_dict[key]
+        return _to_jax_array(val, target_dtype)
 
     # 1. Token embeddings
     model.embed_tokens.embedding.value = _get("model.embed_tokens.weight")
@@ -90,15 +92,16 @@ def load_hf_state_dict(
     if cfg.tie_word_embeddings:
         if "lm_head.weight" in state_dict:
             used_keys.add("lm_head.weight")
+            if isinstance(state_dict, dict):
+                state_dict.pop("lm_head.weight", None)
     else:
         assert model.lm_head is not None
         lm_w = _get("lm_head.weight")
         model.lm_head.kernel.value = jnp.swapaxes(lm_w, 0, 1)
 
     if strict:
-        unused = set(state_dict.keys()) - used_keys
-        # Ignore rotary inv_freq buffers sometimes saved by older transformers checkpoints
-        unused = {k for k in unused if not k.endswith(".rotary_emb.inv_freq")}
+        remaining = set(state_dict.keys()) if isinstance(state_dict, dict) else set(state_dict.keys()) - used_keys
+        unused = {k for k in remaining if not k.endswith(".rotary_emb.inv_freq")}
         if unused:
             raise ValueError(f"Unrecognized keys in Hugging Face state_dict: {sorted(unused)}")
 
