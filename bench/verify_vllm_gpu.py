@@ -61,11 +61,21 @@ def verify_vllm_serving(
         gpu_memory_utilization=0.85,
     )
 
-    lora_request = LoRARequest(
-        lora_name="tensora_tpu_adapter",
-        lora_int_id=1,
-        lora_local_path=str(adapter_dir),
-    )
+    try:
+        lora_request = LoRARequest(
+            lora_name="tensora_tpu_adapter",
+            lora_int_id=1,
+            lora_path=str(adapter_dir),
+        )
+    except TypeError:
+        try:
+            lora_request = LoRARequest(
+                lora_name="tensora_tpu_adapter",
+                lora_int_id=1,
+                lora_local_path=str(adapter_dir),
+            )
+        except TypeError:
+            lora_request = LoRARequest("tensora_tpu_adapter", 1, str(adapter_dir))
 
     sampling_params = SamplingParams(
         temperature=0.0,
@@ -106,3 +116,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     verify_vllm_serving(adapter_path=args.adapter_path, base_model=args.base_model)
+
