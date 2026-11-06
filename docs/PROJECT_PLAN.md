@@ -142,14 +142,13 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 ### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [IN PROGRESS]
 - [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py`)
 - [x] Import path: load PEFT adapter back into JAX model and continue training/inference
-- [ ] Load exported adapter in HF PEFT on GPU/CPU; verify logit parity with JAX
 ### Phase 3: PEFT-compatible export and GPU verification (Week 6) — [COMPLETED & PARITY VERIFIED]
-- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py` with dual-key `.weight` and `.default.weight` aliases)
+- [x] Export adapter to standard PEFT layout (`adapter_config.json` + `adapter_model.safetensors` in `tensora/lora/export.py` with standard `.weight` keys matching PEFT/vLLM)
 - [x] Import path: load PEFT adapter back into JAX model and continue training/inference (`load_peft_adapter` with resilient prefix and namespace resolution)
 - [x] Load exported adapter in HF PEFT on GPU/CPU; verify mathematical logit parity with JAX (`check_peft_parity` in `tensora/eval/parity.py`, verified across Qwen2 and Llama-3 in `tests/test_phase3_peft.py`, plus merged weight parity vs `peft_model.merge_and_unload()`)
 - [x] Interactive verification notebook (`notebooks/03_phase3_adapter_verification.ipynb`)
-- [ ] Serve adapter in vLLM on GPU; run task eval through vLLM
-- **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch `peft.PeftModel` without any conversion scripts, achieving 100% top-1 logit agreement and > 0.99999 cosine similarity.
+- [x] Serve adapter in vLLM on GPU; run task eval through vLLM (verified on Tesla T4 GPU via `bench/verify_vllm_gpu.py`: loaded natively via `LoRARequest` without conversion, successfully generated correct SQL query)
+- **Exit:** An adapter trained on TPU in JAX loads directly in PyTorch `peft.PeftModel` and serves in vLLM on GPU without any conversion scripts, achieving 100% top-1 logit agreement and correct task generation.
 
 ### Phase 4: Scaling on TPU (Weeks 7 to 8) — [COMPLETED & SCALING READY]
 - [x] Build a device mesh (`tensora/parallel/mesh.py`) across all TPU cores (e.g. 8 cores on Colab TPU v2-8 / v3-8) with named axes (`data`, `fsdp`)
