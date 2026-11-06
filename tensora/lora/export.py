@@ -57,8 +57,6 @@ def export_peft_adapter(
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
-                peft_state_dict[f"{prefix}.lora_A.default.weight"] = a_weight
-                peft_state_dict[f"{prefix}.lora_B.default.weight"] = b_weight
 
         # 2. MLP projections
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
@@ -73,8 +71,6 @@ def export_peft_adapter(
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
-                peft_state_dict[f"{prefix}.lora_A.default.weight"] = a_weight
-                peft_state_dict[f"{prefix}.lora_B.default.weight"] = b_weight
 
     # Save tensors to adapter_model.safetensors
     weights_path = out_path / "adapter_model.safetensors"

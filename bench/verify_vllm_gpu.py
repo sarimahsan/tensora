@@ -52,6 +52,24 @@ def verify_vllm_serving(
         print("Run: pip install vllm")
         sys.exit(1)
 
+    # Sanitize adapter keys if necessary: vLLM requires exact '.weight' and strictly rejects '.default.weight'
+    weights_file = adapter_dir / "adapter_model.safetensors"
+    if weights_file.exists():
+        from safetensors import safe_open
+        from safetensors.numpy import save_file
+
+        tensors: dict[str, Any] = {}
+        has_default_keys = False
+        with safe_open(str(weights_file), framework="numpy") as f:
+            for k in f.keys():
+                if ".default.weight" in k:
+                    has_default_keys = True
+                else:
+                    tensors[k] = f.get_tensor(k)
+        if has_default_keys:
+            print("Sanitizing adapter weights for strict vLLM validation (purging .default.weight aliases)...")
+            save_file(tensors, str(weights_file))
+
     print("\n1. Initializing vLLM engine with LoRA support enabled...")
     llm = LLM(
         model=base_model,
