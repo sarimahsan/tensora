@@ -138,3 +138,9 @@ class Trainer:
             "current_learning_rate": cur_lr,
         }
 
+    @property
+    def learning_rate_fn(self) -> optax.Schedule:
+        """Return the learning rate schedule function."""
+        return self.schedule
+
+
