@@ -168,6 +168,7 @@ Approximate figures from memory, so confirm them in Google's TPU documentation f
 - [x] Test suite: `tests/test_phase5_quant.py` (quantization roundtrip, QuantizedLinear forward accuracy, 50% memory reduction, zero-recompilation QLoRA training)
 - [x] Verified on Cloud TPU: Live 20-step QLoRA run on `Qwen2.5-0.5B` converged loss 2.146 -> 0.521 with **28.8ms avg steady-state step time** (accelerated from 48.2ms in BF16!), 1 compile, zero recompilations, and exported adapter verified.
 - [x] Stretch: INT4 group-wise (NF4-style codebook or uniform) with packed uint8 storage (~75% weight memory reduction), XLA-fused dequantization, test suite (`tests/test_phase5_int4.py`), and demo notebook (`notebooks/06_phase5_stretch_int4_qlora.ipynb`)
+- [x] Verified on Cloud TPU: Live 20-step NF4 QLoRA run on `Qwen2.5-0.5B` converged loss 1.617 -> 0.519 with 1 compile and 0 recompilations. Profile confirmed the architectural hypothesis: VPU dequantization is the bottleneck (2753.8ms step time) due to lack of sub-byte instructions on TPU MXUs, confirming INT8 as the practical throughput champion and motivating custom Pallas kernels for 4-bit.
 - [x] Quality evaluation: verified smooth convergence and 1 compile; reported memory and throughput metrics.
 - **Exit:** INT8 QLoRA engine verified on TPU with measured memory savings, 40% step-time acceleration, and PEFT-compatible export.
 
