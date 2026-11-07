@@ -30,8 +30,10 @@ def test_chunked_cross_entropy_value_and_gradient_parity(
 
     if quantize_int8:
         quantize_lora_model_int8(model, quantize_all_linear=True, compute_dtype=jnp.float32)
-        if getattr(model, "lm_head", None) is not None:
-            model.lm_head = QuantizedLinear.from_linear(model.lm_head, compute_dtype=jnp.float32)
+        if getattr(model, "lm_head", None) is not None and not isinstance(
+            model.lm_head, QuantizedLinear
+        ):
+            model.lm_head = QuantizedLinear(model.lm_head, compute_dtype=jnp.float32)
 
     rng = np.random.default_rng(42)
     batch_size, seq_len = 2, 32
@@ -43,14 +45,12 @@ def test_chunked_cross_entropy_value_and_gradient_parity(
     )
     labels = jnp.where(loss_mask > 0.0, labels, -100)
     segment_ids = jnp.asarray([[1] * 28 + [0] * 4, [1] * 16 + [2] * 16], dtype=jnp.int32)
-    position_ids = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
 
     batch = PackedBatch(
         input_ids=input_ids,
         labels=labels,
         loss_mask=loss_mask,
         segment_ids=segment_ids,
-        position_ids=position_ids,
     )
 
     # Check direct hidden_states gradient parity with chunk_size=8
