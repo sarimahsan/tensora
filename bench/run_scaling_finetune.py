@@ -27,9 +27,10 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 # Block torch_tpu / torch_xla BEFORE importing jax, transformers, or datasets
-from tensora.runtime import disable_torch_tpu, init_devices
+from tensora.runtime import apply_jax_compat_shims, disable_torch_tpu, init_devices
 
 disable_torch_tpu()
+apply_jax_compat_shims()
 
 import jax
 import jax.numpy as jnp

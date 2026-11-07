@@ -1,5 +1,9 @@
 """tensora training package: trainer, optimizer, loss, and checkpointing."""
 
+from tensora.runtime import apply_jax_compat_shims
+
+apply_jax_compat_shims()
+
 from tensora.train.checkpoint import load_checkpoint, save_checkpoint
 from tensora.train.loss import compute_masked_cross_entropy
 from tensora.train.trainer import Trainer, TrainingConfig, compute_loss, create_optimizer

@@ -1,5 +1,9 @@
 """Tensora quantization package: INT8 and INT4 (NF4) weight-only QLoRA and memory profiling."""
 
+from tensora.runtime import apply_jax_compat_shims
+
+apply_jax_compat_shims()
+
 from tensora.quant.int4 import (
     NF4_CODEBOOK_VALUES,
     QuantizedLinear4Bit,

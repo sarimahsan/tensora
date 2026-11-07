@@ -1,5 +1,9 @@
 """tensora model package: Llama & Qwen2.5 decoder, RoPE, attention, and safetensors loader."""
 
+from tensora.runtime import apply_jax_compat_shims
+
+apply_jax_compat_shims()
+
 from tensora.model.attention import (
     GroupedQueryAttention,
     LayerKVCache,
