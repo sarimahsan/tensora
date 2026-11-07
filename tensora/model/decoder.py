@@ -342,6 +342,44 @@ class CausalLM(nnx.Module):
         logits = self._compute_logits(hidden_states)
         return logits, new_caches
 
+    def forward_hidden(
+        self,
+        input_ids: jax.Array,
+        position_ids: jax.Array | None = None,
+        segment_ids: jax.Array | None = None,
+    ) -> jax.Array:
+        """Forward pass returning post-RMSNorm hidden states (B, S, H) without computing full logits."""
+        batch_size, seq_len = input_ids.shape
+        hidden_states = self.embed_tokens(input_ids)
+
+        pos_ids = self._resolve_positions(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            position_ids=position_ids,
+            segment_ids=segment_ids,
+            cache_index=None,
+        )
+        cos, sin = compute_rope_cos_sin(pos_ids, self._inv_freq, dtype=hidden_states.dtype)
+
+        for layer in self.layers:
+            if self.gradient_checkpointing:
+                hidden_states = _remat_layer_forward(
+                    layer,
+                    hidden_states,
+                    cos,
+                    sin,
+                    segment_ids,
+                )
+            else:
+                hidden_states, _ = layer(
+                    hidden_states,
+                    cos=cos,
+                    sin=sin,
+                    segment_ids=segment_ids,
+                )
+
+        return self.norm(hidden_states)
+
     def forward_with_intermediates(
         self,
         input_ids: jax.Array,

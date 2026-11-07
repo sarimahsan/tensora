@@ -104,22 +104,18 @@ def _flash_gqa_fwd_impl(
     num_q_tiles = q_len // block_q
     num_kv_tiles = kv_len // block_kv
 
-    # Reshape into tile-major layout for sequential scan
-    q_tiles = jnp.swapaxes(
-        q.reshape(batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim),
-        0,
-        3,
-    )  # (N_q, B, H_kv, G, B_q, D)
-    k_tiles = jnp.swapaxes(
-        k.reshape(batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim),
-        0,
-        2,
-    )  # (N_kv, B, H_kv, B_kv, D)
-    v_tiles = jnp.swapaxes(
-        v.reshape(batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim),
-        0,
-        2,
-    )  # (N_kv, B, H_kv, B_kv, D)
+    # Reshape into tile-major layout for sequential scan:
+    # q_tiles: (N_q, B, H_kv, G, B_q, D)
+    q_tiles = q.reshape(
+        batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim
+    ).transpose(3, 0, 1, 2, 4, 5)
+    # k_tiles, v_tiles: (N_kv, B, H_kv, B_kv, D)
+    k_tiles = k.reshape(
+        batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim
+    ).transpose(2, 0, 1, 3, 4)
+    v_tiles = v.reshape(
+        batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim
+    ).transpose(2, 0, 1, 3, 4)
 
     if has_segments:
         q_seg_tiles = jnp.swapaxes(
@@ -223,10 +219,10 @@ def _flash_gqa_fwd_impl(
     )
 
     # Restore (B, H_kv, G, Q_len, D) and (B, H_kv, G, Q_len)
-    out = jnp.swapaxes(out_tiles, 0, 1).reshape(
+    out = out_tiles.transpose(1, 2, 3, 0, 4, 5).reshape(
         batch_size, num_kv_heads, group_size, q_len, head_dim
     )
-    lse = jnp.swapaxes(lse_tiles, 0, 1).reshape(
+    lse = lse_tiles.transpose(1, 2, 3, 0, 4).reshape(
         batch_size, num_kv_heads, group_size, q_len
     )
     return out, lse
@@ -266,36 +262,24 @@ def _flash_gqa_bwd(
     # Row-wise dot product D = sum_d(dO * O) of shape (B, H_kv, G, Q_len)
     delta = jnp.sum(do.astype(jnp.float32) * out.astype(jnp.float32), axis=-1)
 
-    q_tiles = jnp.swapaxes(
-        q.reshape(batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim),
-        0,
-        3,
-    )
-    do_tiles = jnp.swapaxes(
-        do.reshape(batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim),
-        0,
-        3,
-    )
-    lse_tiles = jnp.swapaxes(
-        lse.reshape(batch_size, num_kv_heads, group_size, num_q_tiles, block_q),
-        0,
-        3,
-    )
-    delta_tiles = jnp.swapaxes(
-        delta.reshape(batch_size, num_kv_heads, group_size, num_q_tiles, block_q),
-        0,
-        3,
-    )
-    k_tiles = jnp.swapaxes(
-        k.reshape(batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim),
-        0,
-        2,
-    )
-    v_tiles = jnp.swapaxes(
-        v.reshape(batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim),
-        0,
-        2,
-    )
+    q_tiles = q.reshape(
+        batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim
+    ).transpose(3, 0, 1, 2, 4, 5)
+    do_tiles = do.reshape(
+        batch_size, num_kv_heads, group_size, num_q_tiles, block_q, head_dim
+    ).transpose(3, 0, 1, 2, 4, 5)
+    lse_tiles = lse.reshape(
+        batch_size, num_kv_heads, group_size, num_q_tiles, block_q
+    ).transpose(3, 0, 1, 2, 4)
+    delta_tiles = delta.reshape(
+        batch_size, num_kv_heads, group_size, num_q_tiles, block_q
+    ).transpose(3, 0, 1, 2, 4)
+    k_tiles = k.reshape(
+        batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim
+    ).transpose(2, 0, 1, 3, 4)
+    v_tiles = v.reshape(
+        batch_size, num_kv_heads, num_kv_tiles, block_kv, head_dim
+    ).transpose(2, 0, 1, 3, 4)
 
     if has_segments:
         q_seg_tiles = jnp.swapaxes(
@@ -403,16 +387,16 @@ def _flash_gqa_bwd(
         (q_tile_indices, q_tiles, do_tiles, lse_tiles, delta_tiles, q_seg_tiles),
     )
 
-    dq = jnp.swapaxes(dq_tiles_final, 0, 1).reshape(
+    dq = dq_tiles_final.transpose(1, 2, 3, 0, 4, 5).reshape(
         batch_size, num_kv_heads, group_size, q_len, head_dim
     )
     dk = (
-        jnp.swapaxes(dk_tiles_final, 0, 1)
+        dk_tiles_final.transpose(1, 2, 0, 3, 4)
         .reshape(batch_size, num_kv_heads, kv_len, head_dim)
         .astype(k.dtype)
     )
     dv = (
-        jnp.swapaxes(dv_tiles_final, 0, 1)
+        dv_tiles_final.transpose(1, 2, 0, 3, 4)
         .reshape(batch_size, num_kv_heads, kv_len, head_dim)
         .astype(v.dtype)
     )
@@ -490,3 +474,4 @@ def flash_gqa_attention(
 __all__ = [
     "flash_gqa_attention",
 ]
+

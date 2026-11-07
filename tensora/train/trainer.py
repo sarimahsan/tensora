@@ -14,7 +14,7 @@ import optax
 from tensora.data.packer import PackedBatch
 from tensora.lora.layer import LoRAParam
 from tensora.model.decoder import CausalLM
-from tensora.train.loss import compute_masked_cross_entropy
+from tensora.train.loss import compute_chunked_cross_entropy, compute_masked_cross_entropy
 
 
 @dataclass
@@ -60,8 +60,19 @@ def create_optimizer(
 def compute_loss(
     model: CausalLM,
     batch: PackedBatch,
+    *,
+    use_chunked_loss: bool = True,
 ) -> jax.Array:
     """Forward pass computing masked cross-entropy loss for a packed batch."""
+    if use_chunked_loss and hasattr(model, "forward_hidden"):
+        hidden_states = model.forward_hidden(
+            input_ids=batch.input_ids,
+            segment_ids=batch.segment_ids,
+        )
+        return compute_chunked_cross_entropy(
+            hidden_states, model, batch.labels, batch.loss_mask
+        )
+
     logits, _ = model(
         input_ids=batch.input_ids,
         segment_ids=batch.segment_ids,
