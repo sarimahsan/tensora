@@ -62,6 +62,7 @@ def measure_model_memory(model: CausalLM) -> dict[str, Any]:
 
     return {
         "total_parameters": total_params,
+        "total_bytes": total_bytes,
         "total_memory_mb": total_mb,
         "hypothetical_bf16_mb": hypothetical_bf16_mb,
         "memory_saved_percent": max(0.0, savings_percent),

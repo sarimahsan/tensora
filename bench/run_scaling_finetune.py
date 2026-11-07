@@ -156,7 +156,7 @@ def run_scaling_experiment(
     should_remat = (
         gradient_checkpointing
         if gradient_checkpointing is not None
-        else (mem_initial["total_bytes"] >= 4 * (1024**3))
+        else (mem_initial.get("total_memory_mb", 0.0) >= 4096.0)
     )
     if should_remat:
         model.gradient_checkpointing_enable()
