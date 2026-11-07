@@ -141,6 +141,19 @@ class DecoderLayer(nnx.Module):
         return hidden_states, updated_cache
 
 
+@nnx.remat
+def _remat_layer_forward(
+    layer: DecoderLayer,
+    hidden_states: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    segment_ids: jax.Array | None,
+) -> jax.Array:
+    """Rematerialized forward pass through a single DecoderLayer (saves activation memory)."""
+    out, _ = layer(hidden_states, cos=cos, sin=sin, segment_ids=segment_ids)
+    return out
+
+
 class CausalLM(nnx.Module):
     """Llama / Qwen2.5 Causal Language Model in JAX / Flax NNX."""
 
@@ -151,6 +164,7 @@ class CausalLM(nnx.Module):
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         empty_init: bool = False,
+        gradient_checkpointing: bool = False,
         rngs: nnx.Rngs | None = None,
     ) -> None:
         if rngs is None:
@@ -158,6 +172,7 @@ class CausalLM(nnx.Module):
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
+        self.gradient_checkpointing = gradient_checkpointing
 
         embed_init = (
             (lambda rng, shape, dtype: jnp.zeros((1, 1), dtype=dtype))
@@ -209,6 +224,14 @@ class CausalLM(nnx.Module):
             rope_theta=config.rope_theta,
             rope_scaling=config.rope_scaling,
         )
+
+    def gradient_checkpointing_enable(self) -> None:
+        """Enable gradient checkpointing (rematerialization) to reduce activation memory."""
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self) -> None:
+        """Disable gradient checkpointing."""
+        self.gradient_checkpointing = False
 
     def _resolve_positions(
         self,
@@ -270,18 +293,29 @@ class CausalLM(nnx.Module):
         cos, sin = compute_rope_cos_sin(pos_ids, self._inv_freq, dtype=hidden_states.dtype)
 
         new_caches: list[LayerKVCache] | None = [] if kv_caches is not None else None
+        use_remat = self.gradient_checkpointing and (kv_caches is None)
+
         for idx, layer in enumerate(self.layers):
-            layer_cache = kv_caches[idx] if kv_caches is not None else None
-            hidden_states, updated_cache = layer(
-                hidden_states,
-                cos=cos,
-                sin=sin,
-                segment_ids=segment_ids,
-                layer_cache=layer_cache,
-                cache_index=cache_index,
-            )
-            if new_caches is not None and updated_cache is not None:
-                new_caches.append(updated_cache)
+            if use_remat:
+                hidden_states = _remat_layer_forward(
+                    layer,
+                    hidden_states,
+                    cos,
+                    sin,
+                    segment_ids,
+                )
+            else:
+                layer_cache = kv_caches[idx] if kv_caches is not None else None
+                hidden_states, updated_cache = layer(
+                    hidden_states,
+                    cos=cos,
+                    sin=sin,
+                    segment_ids=segment_ids,
+                    layer_cache=layer_cache,
+                    cache_index=cache_index,
+                )
+                if new_caches is not None and updated_cache is not None:
+                    new_caches.append(updated_cache)
 
         hidden_states = self.norm(hidden_states)
         logits = self._compute_logits(hidden_states)

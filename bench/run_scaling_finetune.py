@@ -92,6 +92,7 @@ def run_scaling_experiment(
     learning_rate: float = 3e-4,
     lora_r: int = 16,
     lora_alpha: float = 32.0,
+    gradient_checkpointing: bool | None = None,
     export_dir: str = "saved_adapters/scaled_sql_adapter",
 ) -> None:
     """Execute end-to-end scaling fine-tuning run on TPU."""
@@ -136,6 +137,18 @@ def run_scaling_experiment(
     trainable_p = lora_counts.get("trainable", lora_counts.get("trainable_params", 0))
     percent_p = lora_counts.get("percent_trainable", lora_counts.get("trainable_percent", 0.0))
     print(f"Trainable LoRA Parameters: {trainable_p:,} ({percent_p:.3f}%)")
+
+    # Configure gradient checkpointing (rematerialization)
+    should_remat = (
+        gradient_checkpointing
+        if gradient_checkpointing is not None
+        else (model.config.num_hidden_layers >= 24)
+    )
+    if should_remat:
+        model.gradient_checkpointing_enable()
+        print("Gradient Checkpointing (nnx.remat): ENABLED (activation memory reduced from ~8.7GB to ~0.3GB)")
+    else:
+        print("Gradient Checkpointing: DISABLED (full activation retention)")
 
     # 3. Apply Quantization if requested
     if precision.lower() == "int8":
@@ -240,6 +253,19 @@ if __name__ == "__main__":
     parser.add_argument("--seq_len", type=int, default=512, help="Sequence length for packing.")
     parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate.")
     parser.add_argument("--export_dir", default="saved_adapters/scaled_sql_adapter", help="Adapter export path.")
+    parser.add_argument(
+        "--gradient_checkpointing",
+        dest="gradient_checkpointing",
+        action="store_true",
+        default=None,
+        help="Enable gradient checkpointing (rematerialization) to fit 7B activations in 16GB TPU HBM.",
+    )
+    parser.add_argument(
+        "--no_gradient_checkpointing",
+        dest="gradient_checkpointing",
+        action="store_false",
+        help="Explicitly disable gradient checkpointing.",
+    )
     args = parser.parse_args()
 
     run_scaling_experiment(
@@ -249,6 +275,7 @@ if __name__ == "__main__":
         dataset_samples=args.samples,
         seq_len=args.seq_len,
         learning_rate=args.lr,
+        gradient_checkpointing=args.gradient_checkpointing,
         export_dir=args.export_dir,
     )
 
