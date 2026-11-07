@@ -19,7 +19,7 @@ from tensora.train.loss import compute_chunked_cross_entropy, compute_masked_cro
 
 @dataclass
 class TrainingConfig:
-    """Hyperparameters for LoRA fine-tuning."""
+    """Hyperparameters for LoRA / PiSSA / DoRA / LoRA+ fine-tuning."""
 
     learning_rate: float = 2e-4
     min_learning_rate: float = 1e-6
@@ -28,18 +28,19 @@ class TrainingConfig:
     total_steps: int = 100
     max_grad_norm: float = 1.0
     grad_accum_steps: int = 1
+    lora_plus_ratio: float = 1.0  # LoRA+ (ICML 2024): lr_B = lora_plus_ratio * lr_A (e.g. 16.0)
 
 
 def create_optimizer(
     model: CausalLM,
     config: TrainingConfig,
 ) -> tuple[nnx.Optimizer, optax.Schedule]:
-    """Create Optax AdamW optimizer tracking only `LoRAParam` variables."""
+    """Create Optax AdamW optimizer tracking only `LoRAParam` variables (with LoRA+ support)."""
     warmup_steps = min(config.warmup_steps, max(0, config.total_steps - 1))
     decay_steps = max(config.total_steps, warmup_steps + 1)
     init_lr = config.learning_rate / float(warmup_steps + 1)
 
-    schedule = optax.warmup_cosine_decay_schedule(
+    schedule_a = optax.warmup_cosine_decay_schedule(
         init_value=init_lr,
         peak_value=config.learning_rate,
         warmup_steps=warmup_steps,
@@ -47,14 +48,45 @@ def create_optimizer(
         end_value=config.min_learning_rate,
     )
 
-    tx = optax.chain(
-        optax.clip_by_global_norm(config.max_grad_norm),
-        optax.adamw(learning_rate=schedule, weight_decay=config.weight_decay),
-    )
+    if abs(config.lora_plus_ratio - 1.0) <= 1e-6:
+        tx = optax.chain(
+            optax.clip_by_global_norm(config.max_grad_norm),
+            optax.adamw(learning_rate=schedule_a, weight_decay=config.weight_decay),
+        )
+    else:
+        # LoRA+ asymmetric learning rate: scale learning rate of lora_b / dora_magnitude by lora_plus_ratio
+        ratio = float(config.lora_plus_ratio)
+        schedule_b = optax.warmup_cosine_decay_schedule(
+            init_value=init_lr * ratio,
+            peak_value=config.learning_rate * ratio,
+            warmup_steps=warmup_steps,
+            decay_steps=decay_steps,
+            end_value=config.min_learning_rate * ratio,
+        )
 
-    # Optax only tracks LoRAParam, freezing base weights
+        def _label_fn(params: Any) -> Any:
+            def _map_path(path: tuple[Any, ...], _: Any) -> str:
+                path_str = "/".join(str(p) for p in path)
+                if "lora_b" in path_str or "dora_magnitude" in path_str:
+                    return "fast_b"
+                return "base_a"
+
+            return jax.tree_util.tree_map_with_path(_map_path, params)
+
+        tx = optax.chain(
+            optax.clip_by_global_norm(config.max_grad_norm),
+            optax.multi_transform(
+                {
+                    "base_a": optax.adamw(learning_rate=schedule_a, weight_decay=config.weight_decay),
+                    "fast_b": optax.adamw(learning_rate=schedule_b, weight_decay=config.weight_decay),
+                },
+                _label_fn,
+            ),
+        )
+
+    # Optax only tracks LoRAParam, freezing base weights and FrozenAdapterState
     optimizer = nnx.Optimizer(model, tx, wrt=LoRAParam)
-    return optimizer, schedule
+    return optimizer, schedule_a
 
 
 def compute_loss(

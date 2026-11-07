@@ -11,11 +11,19 @@ from tensora.lora.inject import (
     inject_lora,
     merge_lora_weights,
 )
-from tensora.lora.layer import LoRALinear
+from tensora.lora.layer import (
+    FrozenAdapterState,
+    LoRALinear,
+    LoRAParam,
+    compute_pissa_svd_init,
+)
 
 __all__ = [
+    "FrozenAdapterState",
     "LoRAConfig",
     "LoRALinear",
+    "LoRAParam",
+    "compute_pissa_svd_init",
     "count_lora_parameters",
     "export_peft_adapter",
     "inject_lora",

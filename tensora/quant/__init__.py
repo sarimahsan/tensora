@@ -16,6 +16,7 @@ from tensora.quant.int4 import (
 from tensora.quant.int8 import (
     QuantizedLinear,
     dequantize_weight_int8,
+    quantize_activation_int8,
     quantize_lora_model_int8,
     quantize_model_int8,
     quantize_weight_int8,
@@ -31,6 +32,7 @@ __all__ = [
     "format_memory_report",
     "get_nf4_codebook",
     "measure_model_memory",
+    "quantize_activation_int8",
     "quantize_lora_model_int4",
     "quantize_lora_model_int8",
     "quantize_model_int4",

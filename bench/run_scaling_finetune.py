@@ -102,6 +102,11 @@ def run_scaling_experiment(
     learning_rate: float = 3e-4,
     lora_r: int = 16,
     lora_alpha: float = 32.0,
+    init_mode: str = "standard",
+    use_dora: bool = False,
+    lora_plus_ratio: float = 1.0,
+    act_quant: bool = False,
+    quant_type: str = "nf4",
     gradient_checkpointing: bool | None = None,
     kill_stale: bool = False,
     reexec_on_kill: bool = False,
@@ -111,11 +116,23 @@ def run_scaling_experiment(
     devices = init_devices(kill_stale=kill_stale, reexec_on_kill=reexec_on_kill)
     from transformers import AutoTokenizer
 
+    mode_tags = [precision.upper()]
+    if act_quant and precision.lower() == "int8":
+        mode_tags.append("W8A8-MXU")
+    elif precision.lower() == "int4":
+        mode_tags.append(f"{quant_type.upper()}-MXU" if quant_type == "int4" else "NF4")
+    if init_mode == "pissa":
+        mode_tags.append("PiSSA-SVD")
+    if use_dora:
+        mode_tags.append("DoRA")
+    if lora_plus_ratio > 1.0:
+        mode_tags.append(f"LoRA+({lora_plus_ratio:g}x)")
+
     print("=" * 70)
     print("Tensora: Large Model Scaling & Fine-Tuning Benchmark")
     print("=" * 70)
     print(f"Target Model   : {model_id}")
-    print(f"Precision Mode : {precision.upper()}")
+    print(f"Precision Mode : {' + '.join(mode_tags)}")
     print(f"Hardware       : {len(devices)} device(s) - {devices[0].device_kind}")
     print(f"Sequence Length: {seq_len} tokens")
     print(f"Total Steps    : {num_steps}")
@@ -139,18 +156,23 @@ def run_scaling_experiment(
     print("\nInitial Footprint:")
     print(format_memory_report(mem_initial))
 
-    # 2. Inject LoRA
-    print(f"\n2. Injecting LoRA adapters (r={lora_r}, alpha={lora_alpha})...")
+    # 2. Inject LoRA / PiSSA / DoRA
+    print(
+        f"\n2. Injecting adapters (r={lora_r}, alpha={lora_alpha}, "
+        f"init_mode={init_mode}, use_dora={use_dora})..."
+    )
     lora_cfg = LoRAConfig(
         r=lora_r,
         lora_alpha=lora_alpha,
         target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
+        init_mode=init_mode,
+        use_dora=use_dora,
     )
     inject_lora(model, lora_cfg)
     lora_counts = count_lora_parameters(model)
     trainable_p = lora_counts.get("trainable", lora_counts.get("trainable_params", 0))
     percent_p = lora_counts.get("percent_trainable", lora_counts.get("trainable_percent", 0.0))
-    print(f"Trainable LoRA Parameters: {trainable_p:,} ({percent_p:.3f}%)")
+    print(f"Trainable Adapter Parameters: {trainable_p:,} ({percent_p:.3f}%)")
 
     # Configure gradient checkpointing (rematerialization) dynamically based on model footprint (>= 4 GB)
     should_remat = (
@@ -166,16 +188,29 @@ def run_scaling_experiment(
 
     # 3. Apply Quantization if requested
     if precision.lower() == "int8":
-        print("\n3. INT8 Quantized Base Projections (50% memory cut)...")
-        quantized = quantize_lora_model_int8(model, quantize_all_linear=True, compute_dtype=jnp.bfloat16)
+        w_mode = "W8A8 Dynamic INT8xINT8 MXU" if act_quant else "W8A16 INT8"
+        print(f"\n3. {w_mode} Quantized Base Projections (50% memory cut)...")
+        quantized = quantize_lora_model_int8(
+            model,
+            quantize_all_linear=True,
+            compute_dtype=jnp.bfloat16,
+            act_quant=act_quant,
+        )
         num_linear_mods = len(quantized) if quantized else (len(model.layers) * 7)
-        print(f"All {num_linear_mods} base linear projection modules active in INT8 precision!")
+        print(f"All {num_linear_mods} base linear projection modules active in {w_mode} precision!")
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     elif precision.lower() == "int4":
-        print("\n3. Quantizing base linear projections to INT4 NF4 (75% memory cut)...")
-        quantized = quantize_lora_model_int4(model, group_size=64, quant_type="nf4", quantize_all_linear=True, compute_dtype=jnp.bfloat16)
-        print(f"Quantized {len(quantized)} linear projection modules to NF4 group-wise!")
+        q4_label = "MXU-Native Blocked INT4" if quant_type.lower() == "int4" else "INT4 NF4"
+        print(f"\n3. Quantizing base linear projections to {q4_label} (75% memory cut)...")
+        quantized = quantize_lora_model_int4(
+            model,
+            group_size=64,
+            quant_type=quant_type,
+            quantize_all_linear=True,
+            compute_dtype=jnp.bfloat16,
+        )
+        print(f"Quantized {len(quantized)} linear projection modules to {q4_label} group-wise!")
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     else:
@@ -202,6 +237,7 @@ def run_scaling_experiment(
         warmup_steps=max(2, int(num_steps * 0.1)),
         total_steps=num_steps,
         weight_decay=0.01,
+        lora_plus_ratio=lora_plus_ratio,
     )
     trainer = Trainer(model, train_cfg)
 
@@ -264,6 +300,36 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=200, help="Number of instruction dataset samples.")
     parser.add_argument("--seq_len", type=int, default=512, help="Sequence length for packing.")
     parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate.")
+    parser.add_argument(
+        "--init_mode",
+        choices=["standard", "pissa"],
+        default="standard",
+        help="Adapter initialization: 'standard' (zero-B) or 'pissa' (SVD-residual outlier-free init).",
+    )
+    parser.add_argument(
+        "--use_dora",
+        action="store_true",
+        default=False,
+        help="Enable DoRA (Weight-Decomposed Low-Rank Adaptation).",
+    )
+    parser.add_argument(
+        "--lora_plus_ratio",
+        type=float,
+        default=1.0,
+        help="LoRA+ learning rate multiplier for B / magnitude relative to A (e.g. 16.0).",
+    )
+    parser.add_argument(
+        "--w8a8",
+        action="store_true",
+        default=False,
+        help="Enable W8A8 dynamic per-token INT8 x INT8 MXU training in int8 precision mode.",
+    )
+    parser.add_argument(
+        "--quant_type",
+        choices=["nf4", "int4"],
+        default="nf4",
+        help="4-bit quantization mode when --precision int4: 'int4' (MXU-native blocked) or 'nf4'.",
+    )
     parser.add_argument("--export_dir", default="saved_adapters/scaled_sql_adapter", help="Adapter export path.")
     parser.add_argument(
         "--gradient_checkpointing",
@@ -294,6 +360,11 @@ if __name__ == "__main__":
         dataset_samples=args.samples,
         seq_len=args.seq_len,
         learning_rate=args.lr,
+        init_mode=args.init_mode,
+        use_dora=args.use_dora,
+        lora_plus_ratio=args.lora_plus_ratio,
+        act_quant=args.w8a8,
+        quant_type=args.quant_type,
         gradient_checkpointing=args.gradient_checkpointing,
         kill_stale=args.kill_stale,
         reexec_on_kill=True,

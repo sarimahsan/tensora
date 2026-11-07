@@ -24,6 +24,8 @@ class LoRAConfig:
     )
     lora_dropout: float = 0.0
     adapter_dtype: str = "float32"
+    init_mode: str = "standard"  # "standard" or "pissa" (SVD-residual outlier-free init)
+    use_dora: bool = False  # Weight-Decomposed Low-Rank Adaptation (DoRA)
 
     def to_peft_dict(self, base_model_name_or_path: str = "") -> dict[str, Any]:
         """Generate Hugging Face PEFT-compatible `adapter_config.json` dictionary."""
@@ -36,9 +38,10 @@ class LoRAConfig:
             "lora_dropout": self.lora_dropout,
             "target_modules": list(self.target_modules),
             "bias": "none",
+            "use_dora": self.use_dora,
             "modules_to_save": None,
             "inference_mode": True,
-            "init_lora_weights": True,
+            "init_lora_weights": "pissa" if self.init_mode == "pissa" else True,
         }
 
 
@@ -77,6 +80,8 @@ def inject_lora(
                         r=config.r,
                         lora_alpha=config.lora_alpha,
                         lora_dropout=config.lora_dropout,
+                        init_mode=config.init_mode,
+                        use_dora=config.use_dora,
                         adapter_dtype=adapter_dtype,
                         rngs=rngs,
                     )
@@ -93,6 +98,8 @@ def inject_lora(
                         r=config.r,
                         lora_alpha=config.lora_alpha,
                         lora_dropout=config.lora_dropout,
+                        init_mode=config.init_mode,
+                        use_dora=config.use_dora,
                         adapter_dtype=adapter_dtype,
                         rngs=rngs,
                     )

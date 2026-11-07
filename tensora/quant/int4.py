@@ -8,6 +8,7 @@ directly in compute registers without materializing full-precision weight buffer
 
 from __future__ import annotations
 
+from functools import partial
 import math
 from typing import Any, Sequence
 
@@ -156,6 +157,186 @@ def dequantize_weight_int4(
     return jnp.reshape(scaled_w, (in_features, out_features))
 
 
+def _unpack_int4_signed_grouped(
+    packed_qweight: jax.Array,
+    group_size: int,
+) -> jax.Array:
+    """Unpack packed uint8 nibbles into signed int8 tensor `(num_groups, group_size, out_features)` in [-8, 7].
+
+    Uses pure integer bitwise shifts/masks without floating-point casts or VPU lookup tables,
+    so the resulting `int8` blocks feed directly into TPU MXU `dot_general`.
+    """
+    half_k, out_features = packed_qweight.shape
+    in_features = half_k * 2
+    num_groups = in_features // group_size
+
+    even_u8 = jnp.bitwise_and(packed_qweight, jnp.uint8(0x0F))
+    odd_u8 = jnp.bitwise_and(jnp.right_shift(packed_qweight, jnp.uint8(4)), jnp.uint8(0x0F))
+
+    even_i8 = even_u8.astype(jnp.int8) - jnp.int8(8)
+    odd_i8 = odd_u8.astype(jnp.int8) - jnp.int8(8)
+
+    interleaved = jnp.stack([even_i8, odd_i8], axis=1)  # (half_k, 2, out_features)
+    return jnp.reshape(interleaved, (num_groups, group_size, out_features))
+
+
+def _dot_grouped_int8(
+    lhs: jax.Array,
+    rhs_int8: jax.Array,
+    lhs_contract_dim: int,
+    rhs_contract_dim: int,
+    dtype: jnp.dtype,
+) -> jax.Array:
+    """Batched MXU contraction over group dimension 0 with integer RHS."""
+    dnums = (((lhs_contract_dim,), (rhs_contract_dim,)), ((0,), (0,)))
+    try:
+        return jax.lax.dot_general(
+            lhs,
+            rhs_int8,
+            dimension_numbers=dnums,
+            preferred_element_type=dtype,
+        )
+    except TypeError:
+        return jax.lax.dot_general(
+            lhs,
+            rhs_int8.astype(dtype),
+            dimension_numbers=dnums,
+            preferred_element_type=dtype,
+        )
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _int4_mxu_linear_apply(
+    x: jax.Array,
+    packed_qweight: jax.Array,
+    scales: jax.Array,
+    group_size: int,
+) -> jax.Array:
+    """MXU-native blocked INT4 linear projection bypassing VPU float weight dequantization.
+
+    Factors group scales `S_{g, n}` outside the inner group contraction over `group_size`:
+        y_{m, n} = sum_g (S_{g, n} / 7) * sum_{j=1}^{group_size} x_{m, g, j} * W^{int4}_{g, j, n}
+    so `W^{int4}` is fed as signed `int8` directly into the TPU MXU systolic array via batched
+    `dot_general`, and zero dequantized float weight matrices are materialized or hoisted in HBM.
+    """
+    target_dtype = x.dtype
+    orig_shape = x.shape
+    in_features = orig_shape[-1]
+    out_features = packed_qweight.shape[1]
+    num_groups = in_features // group_size
+    batch_tokens = int(math.prod(orig_shape[:-1]))
+
+    q_grouped = _unpack_int4_signed_grouped(packed_qweight, group_size)  # (G, B_g, N) int8
+    x_grouped = jnp.swapaxes(
+        jnp.reshape(x, (batch_tokens, num_groups, group_size)), 0, 1
+    )  # (G, M, B_g)
+
+    # Batched MXU contraction: (G, M, B_g) x (G, B_g, N) -> (G, M, N)
+    partial_gmn = _dot_grouped_int8(
+        x_grouped,
+        q_grouped,
+        lhs_contract_dim=2,
+        rhs_contract_dim=1,
+        dtype=jnp.float32,
+    )
+    eff_scales = scales.astype(jnp.float32) / 7.0  # (G, 1, N)
+    out_mn = jnp.sum(partial_gmn * eff_scales, axis=0).astype(target_dtype)
+    return jnp.reshape(out_mn, (*orig_shape[:-1], out_features))
+
+
+def _int4_mxu_fwd(
+    x: jax.Array,
+    packed_qweight: jax.Array,
+    scales: jax.Array,
+    group_size: int,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    y = _int4_mxu_linear_apply(x, packed_qweight, scales, group_size)
+    return y, (packed_qweight, scales)
+
+
+def _int4_mxu_bwd(
+    group_size: int,
+    res: tuple[jax.Array, jax.Array],
+    g: jax.Array,
+) -> tuple[jax.Array, None, None]:
+    packed_qweight, scales = res
+    target_dtype = g.dtype
+    orig_shape = g.shape
+    out_features = orig_shape[-1]
+    in_features = packed_qweight.shape[0] * 2
+    num_groups = in_features // group_size
+    batch_tokens = int(math.prod(orig_shape[:-1]))
+
+    q_grouped = _unpack_int4_signed_grouped(packed_qweight, group_size)  # (G, B_g, N) int8
+    g_2d = jnp.reshape(g.astype(jnp.float32), (batch_tokens, out_features))
+    eff_scales = scales.astype(jnp.float32) / 7.0  # (G, 1, N)
+    g_scaled = g_2d[None, :, :] * eff_scales  # (G, M, N)
+
+    # Batched MXU backward contraction: (G, M, N) x (G, B_g, N) -> (G, M, B_g)
+    dx_g = _dot_grouped_int8(
+        g_scaled.astype(target_dtype),
+        q_grouped,
+        lhs_contract_dim=2,
+        rhs_contract_dim=2,
+        dtype=target_dtype,
+    )
+    dx = jnp.reshape(jnp.swapaxes(dx_g, 0, 1), (*orig_shape[:-1], in_features))
+    return dx, None, None
+
+
+_int4_mxu_linear_apply.defvjp(_int4_mxu_fwd, _int4_mxu_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _nf4_linear_apply(
+    x: jax.Array,
+    packed_qweight: jax.Array,
+    scales: jax.Array,
+    group_size: int,
+) -> jax.Array:
+    """Custom-VJP NF4 linear projection that prevents remat partial_eval from hoisting weights."""
+    target_dtype = x.dtype
+    w = dequantize_weight_int4(
+        packed_qweight,
+        scales,
+        group_size=group_size,
+        quant_type="nf4",
+        dtype=target_dtype,
+    )
+    return jnp.matmul(x, w)
+
+
+def _nf4_fwd(
+    x: jax.Array,
+    packed_qweight: jax.Array,
+    scales: jax.Array,
+    group_size: int,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    y = _nf4_linear_apply(x, packed_qweight, scales, group_size)
+    return y, (packed_qweight, scales)
+
+
+def _nf4_bwd(
+    group_size: int,
+    res: tuple[jax.Array, jax.Array],
+    g: jax.Array,
+) -> tuple[jax.Array, None, None]:
+    packed_qweight, scales = res
+    target_dtype = g.dtype
+    w = dequantize_weight_int4(
+        packed_qweight,
+        scales,
+        group_size=group_size,
+        quant_type="nf4",
+        dtype=target_dtype,
+    )
+    dx = jnp.matmul(g, jnp.swapaxes(w, 0, 1))
+    return dx, None, None
+
+
+_nf4_linear_apply.defvjp(_nf4_fwd, _nf4_bwd)
+
+
 class QuantizedLinear4Bit(nnx.Module):
     """Linear layer storing frozen base weights in INT4/NF4 with group-wise scales.
 
@@ -198,15 +379,22 @@ class QuantizedLinear4Bit(nnx.Module):
 
     def __call__(self, x: jax.Array) -> jax.Array:
         target_dtype = x.dtype
-        # On-the-fly dequantization: XLA fuses unpack + lookup + scale + matmul
-        w = dequantize_weight_int4(
-            self.packed_qweight.value,
-            self.scales.value,
-            group_size=self.effective_group_size,
-            quant_type=self.quant_type,
-            dtype=target_dtype,
-        )
-        y = jnp.matmul(x, w, precision=jax.lax.Precision.HIGHEST)
+        if self.quant_type == "int4":
+            # Fast MXU-native blocked INT4 path (no VPU codebook gather or float weight materialization)
+            y = _int4_mxu_linear_apply(
+                x,
+                self.packed_qweight.value,
+                self.scales.value,
+                self.effective_group_size,
+            )
+        else:
+            # NF4 codebook path wrapped in custom_vjp so remat never hoists BF16 weights
+            y = _nf4_linear_apply(
+                x,
+                self.packed_qweight.value,
+                self.scales.value,
+                self.effective_group_size,
+            )
         if self.bias is not None:
             y = y + self.bias.value.astype(target_dtype)
         return y

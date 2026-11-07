@@ -46,31 +46,41 @@ def export_peft_adapter(
             mod = getattr(layer.self_attn, proj_name, None)
             if isinstance(mod, LoRALinear):
                 prefix = f"base_model.model.model.layers.{i}.self_attn.{proj_name}"
+                a_fac, b_fac = mod.get_export_factors()
                 # PyTorch PEFT Linear weights are (out, in), so:
                 # lora_A.weight has shape (r, in_features) -> transpose JAX (in, r)
                 # lora_B.weight has shape (out_features, r) -> transpose JAX (r, out)
                 a_weight = np.ascontiguousarray(
-                    np.asarray(jnp.swapaxes(mod.lora_a.value, 0, 1).astype(jnp.float32))
+                    np.asarray(jnp.swapaxes(a_fac, 0, 1).astype(jnp.float32))
                 )
                 b_weight = np.ascontiguousarray(
-                    np.asarray(jnp.swapaxes(mod.lora_b.value, 0, 1).astype(jnp.float32))
+                    np.asarray(jnp.swapaxes(b_fac, 0, 1).astype(jnp.float32))
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
+                if mod.use_dora and mod.dora_magnitude is not None:
+                    peft_state_dict[f"{prefix}.lora_magnitude_vector"] = np.ascontiguousarray(
+                        np.asarray(mod.dora_magnitude.value.squeeze(0).astype(jnp.float32))
+                    )
 
         # 2. MLP projections
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(layer.mlp, mlp_name, None)
             if isinstance(mod, LoRALinear):
                 prefix = f"base_model.model.model.layers.{i}.mlp.{mlp_name}"
+                a_fac, b_fac = mod.get_export_factors()
                 a_weight = np.ascontiguousarray(
-                    np.asarray(jnp.swapaxes(mod.lora_a.value, 0, 1).astype(jnp.float32))
+                    np.asarray(jnp.swapaxes(a_fac, 0, 1).astype(jnp.float32))
                 )
                 b_weight = np.ascontiguousarray(
-                    np.asarray(jnp.swapaxes(mod.lora_b.value, 0, 1).astype(jnp.float32))
+                    np.asarray(jnp.swapaxes(b_fac, 0, 1).astype(jnp.float32))
                 )
                 peft_state_dict[f"{prefix}.lora_A.weight"] = a_weight
                 peft_state_dict[f"{prefix}.lora_B.weight"] = b_weight
+                if mod.use_dora and mod.dora_magnitude is not None:
+                    peft_state_dict[f"{prefix}.lora_magnitude_vector"] = np.ascontiguousarray(
+                        np.asarray(mod.dora_magnitude.value.squeeze(0).astype(jnp.float32))
+                    )
 
     # Save tensors to adapter_model.safetensors
     weights_path = out_path / "adapter_model.safetensors"
