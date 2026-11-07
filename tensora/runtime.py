@@ -160,20 +160,32 @@ def apply_jax_compat_shims() -> None:
 def disable_torch_tpu() -> None:
     """Prevent PyTorch (`torch_tpu` / `torch_xla`) from acquiring the TPU lock needed by JAX.
 
-    Safe to call before or after importing `torch`. Never imports `torch` itself so that
-    Colab's `torch_tpu` autoloader hook is blocked before it can grab `libtpu.so`.
+    Sets `TORCH_DEVICE_BACKEND_AUTOLOAD=0` (PyTorch's official mechanism to skip loading
+    out-of-tree device backend extensions like `torch_tpu` on `import torch`) and registers
+    no-op stub modules so `libtpu.so` is never claimed by PyTorch.
     """
     import types
 
-    # Pre-register no-op stub modules so `import torch` entrypoints never load the real
-    # C++ `torch_tpu` / `torch_xla` PJRT plugins that steal `libtpu.so` from JAX.
-    for mod_name in ("torch_tpu", "torch_xla", "torch_xla.core", "torch_xla.core.xla_model"):
+    # 1. Official PyTorch env var to disable `torch_tpu` entrypoint autoloading on `import torch`
+    os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
+    # 2. Pre-register no-op stub modules (including `torch_tpu._loader`) so even explicit imports
+    # never load the C++ PJRT plugin that steals `libtpu.so` from JAX.
+    for mod_name in (
+        "torch_tpu",
+        "torch_tpu._loader",
+        "torch_xla",
+        "torch_xla.core",
+        "torch_xla.core.xla_model",
+    ):
         if mod_name not in sys.modules:
             stub = types.ModuleType(mod_name)
             stub.__path__ = []  # type: ignore[attr-defined]
+            stub._autoload = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+            stub.__getattr__ = lambda name: (lambda *args, **kwargs: None)  # type: ignore[attr-defined]
             sys.modules[mod_name] = stub
 
-    # If torch was already imported in this process, neutralize its .tpu namespace
+    # 3. If torch was already imported in this process, neutralize its .tpu namespace
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and hasattr(torch_mod, "tpu"):
         try:
