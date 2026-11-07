@@ -92,7 +92,6 @@ def create_optimizer(
 def compute_loss(
     model: CausalLM,
     batch: PackedBatch,
-    *,
     use_chunked_loss: bool = True,
 ) -> jax.Array:
     """Forward pass computing masked cross-entropy loss for a packed batch."""
