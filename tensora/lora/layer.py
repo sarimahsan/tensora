@@ -74,14 +74,16 @@ def compute_pissa_svd_init(
     inv_sqrt_scale = 1.0 / math.sqrt(max(scaling, 1e-8))
     sqrt_s = np.sqrt(np.maximum(s_r, 0.0)) * inv_sqrt_scale
 
-    a_init_np = u_r * sqrt_s[None, :]  # (in_features, r)
-    b_init_np = sqrt_s[:, None] * vt_r  # (r, out_features)
-    w_res_np = w_np - float(scaling) * (a_init_np @ b_init_np)
+    a_init = jnp.asarray(u_r * sqrt_s[None, :], dtype=jnp.float32)  # (in_features, r)
+    b_init = jnp.asarray(sqrt_s[:, None] * vt_r, dtype=jnp.float32)  # (r, out_features)
+    w_res = jnp.asarray(w_np, dtype=jnp.float32) - float(scaling) * jnp.matmul(
+        a_init, b_init, precision=jax.lax.Precision.HIGHEST
+    )
 
     return (
-        jnp.asarray(a_init_np, dtype=jnp.float32),
-        jnp.asarray(b_init_np, dtype=jnp.float32),
-        jnp.asarray(w_res_np, dtype=weight.dtype),
+        a_init,
+        b_init,
+        w_res.astype(weight.dtype),
     )
 
 
