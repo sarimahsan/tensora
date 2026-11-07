@@ -56,6 +56,14 @@ def evaluate_zero_shot_sql(
     correct_syntax = 0
     total = len(test_pairs)
 
+    # Collect EOS token IDs dynamically from tokenizer and model config
+    eos_ids: set[int] = set()
+    for candidate in (getattr(tokenizer, "eos_token_id", None), getattr(model.config, "eos_token_id", None)):
+        if isinstance(candidate, int):
+            eos_ids.add(candidate)
+        elif isinstance(candidate, (list, tuple, set)):
+            eos_ids.update(int(x) for x in candidate if x is not None)
+
     print(f"\n--- Evaluating on {total} held-out SQL prompts ---")
     for i, (prompt, target_sql) in enumerate(test_pairs[:total]):
         input_ids = jnp.asarray([tokenizer.encode(prompt, add_special_tokens=False)], dtype=jnp.int32)
@@ -65,7 +73,7 @@ def evaluate_zero_shot_sql(
             logits, _ = model(curr_ids)
             next_token = int(jnp.argmax(logits[0, -1, :]))
             curr_ids = jnp.concatenate([curr_ids, jnp.asarray([[next_token]], dtype=jnp.int32)], axis=1)
-            if next_token in (tokenizer.eos_token_id, 151645, 151643):
+            if next_token in eos_ids:
                 break
 
         generated_text = tokenizer.decode(curr_ids[0][input_ids.shape[1]:], skip_special_tokens=True).strip()
@@ -143,15 +151,15 @@ def run_scaling_experiment(
     percent_p = lora_counts.get("percent_trainable", lora_counts.get("trainable_percent", 0.0))
     print(f"Trainable LoRA Parameters: {trainable_p:,} ({percent_p:.3f}%)")
 
-    # Configure gradient checkpointing (rematerialization)
+    # Configure gradient checkpointing (rematerialization) dynamically based on model footprint (>= 4 GB)
     should_remat = (
         gradient_checkpointing
         if gradient_checkpointing is not None
-        else (model.config.num_hidden_layers >= 24)
+        else (mem_initial["total_bytes"] >= 4 * (1024**3))
     )
     if should_remat:
         model.gradient_checkpointing_enable()
-        print("Gradient Checkpointing (nnx.remat): ENABLED (activation memory reduced from ~8.7GB to ~0.3GB)")
+        print("Gradient Checkpointing (nnx.remat): ENABLED (recomputes layer activations during backprop)")
     else:
         print("Gradient Checkpointing: DISABLED (full activation retention)")
 
@@ -159,10 +167,8 @@ def run_scaling_experiment(
     if precision.lower() == "int8":
         print("\n3. INT8 Quantized Base Projections (50% memory cut)...")
         quantized = quantize_lora_model_int8(model, quantize_all_linear=True, compute_dtype=jnp.bfloat16)
-        if quantized:
-            print(f"Quantized {len(quantized)} linear projection modules to INT8!")
-        else:
-            print("All 252+ base linear projection modules active in INT8 precision!")
+        num_linear_mods = len(quantized) if quantized else (len(model.layers) * 7)
+        print(f"All {num_linear_mods} base linear projection modules active in INT8 precision!")
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     elif precision.lower() == "int4":

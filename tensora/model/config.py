@@ -1,4 +1,4 @@
-"""Model configuration for Llama and Qwen2.5 architectures."""
+"""Dynamic model configuration parser for Transformer decoders (Qwen2.5, Llama-3, Mistral, etc.)."""
 
 from __future__ import annotations
 
@@ -10,26 +10,29 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Configuration for a Llama / Qwen2.5 family Transformer decoder."""
+    """Configuration for a pre-norm GQA + SwiGLU Transformer decoder.
+
+    Parsed dynamically from any Hugging Face `config.json` via `ModelConfig.from_hf_config(...)`.
+    """
 
     model_type: str = "qwen2"
-    vocab_size: int = 151936
-    hidden_size: int = 896
-    intermediate_size: int = 4864
-    num_hidden_layers: int = 24
-    num_attention_heads: int = 14
-    num_key_value_heads: int = 2
+    vocab_size: int = 32000
+    hidden_size: int = 512
+    intermediate_size: int = 1536
+    num_hidden_layers: int = 8
+    num_attention_heads: int = 8
+    num_key_value_heads: int = 4
     head_dim: int | None = None
     rms_norm_eps: float = 1e-6
-    rope_theta: float = 1_000_000.0
+    rope_theta: float = 10000.0
     max_position_embeddings: int = 32768
     tie_word_embeddings: bool = True
-    qkv_bias: bool = True
+    qkv_bias: bool = False
     o_bias: bool = False
     mlp_bias: bool = False
     rope_scaling: dict[str, Any] | None = field(default=None)
-    bos_token_id: int | None = 151643
-    eos_token_id: int | list[int] | None = 151645
+    bos_token_id: int | None = None
+    eos_token_id: int | list[int] | None = None
 
     @property
     def effective_head_dim(self) -> int:
@@ -48,19 +51,19 @@ class ModelConfig:
 
     @classmethod
     def from_hf_dict(cls, data: dict[str, Any]) -> ModelConfig:
-        """Create a ModelConfig from a Hugging Face config.json dictionary."""
-        model_type = data.get("model_type", "qwen2").lower()
+        """Create a ModelConfig dynamically from a Hugging Face `config.json` dictionary."""
+        model_type = str(data.get("model_type", "llama")).lower()
 
-        # In Hugging Face transformers:
-        # - Qwen2 always uses bias on Q, K, V projections (and no bias on O projection)
-        # - Llama uses `attention_bias` (defaults to False) on Q, K, V, O
-        if model_type == "qwen2":
-            qkv_bias = data.get("qkv_bias", True)
-            o_bias = False
+        # Resolve attention projection bias settings from config keys or architecture defaults
+        if "qkv_bias" in data:
+            qkv_bias = bool(data["qkv_bias"])
+        elif "attention_bias" in data:
+            qkv_bias = bool(data["attention_bias"])
         else:
-            attn_bias = bool(data.get("attention_bias", False))
-            qkv_bias = data.get("qkv_bias", attn_bias)
-            o_bias = data.get("o_bias", attn_bias)
+            qkv_bias = model_type.startswith("qwen2")
+
+        o_bias = bool(data.get("o_bias", data.get("attention_bias", False)))
+        mlp_bias = bool(data.get("mlp_bias", False))
 
         hidden_size = int(data["hidden_size"])
         num_attention_heads = int(data["num_attention_heads"])
@@ -82,9 +85,9 @@ class ModelConfig:
             rope_theta=float(data.get("rope_theta", 10000.0)),
             max_position_embeddings=int(data.get("max_position_embeddings", 32768)),
             tie_word_embeddings=bool(data.get("tie_word_embeddings", False)),
-            qkv_bias=bool(qkv_bias),
-            o_bias=bool(o_bias),
-            mlp_bias=bool(data.get("mlp_bias", False)),
+            qkv_bias=qkv_bias,
+            o_bias=o_bias,
+            mlp_bias=mlp_bias,
             rope_scaling=data.get("rope_scaling"),
             bos_token_id=data.get("bos_token_id"),
             eos_token_id=data.get("eos_token_id"),
@@ -92,7 +95,7 @@ class ModelConfig:
 
     @classmethod
     def from_hf_config(cls, path_or_repo_id: str | Path) -> ModelConfig:
-        """Load ModelConfig from a local config.json, directory, or HF repo ID."""
+        """Load ModelConfig dynamically from a local `config.json`, directory, or HF Hub repo ID."""
         path = Path(path_or_repo_id)
         if path.is_file():
             with open(path, "r", encoding="utf-8") as f:
@@ -112,6 +115,7 @@ class ModelConfig:
             return cls.from_hf_dict(json.load(f))
 
 
+# Synthetic miniature configs strictly for fast, zero-network unit tests
 MODEL_PRESETS: dict[str, ModelConfig] = {
     "tiny-qwen2": ModelConfig(
         model_type="qwen2",
@@ -141,103 +145,4 @@ MODEL_PRESETS: dict[str, ModelConfig] = {
         tie_word_embeddings=False,
         qkv_bias=False,
     ),
-    "qwen/qwen2.5-0.5b": ModelConfig(
-        model_type="qwen2",
-        vocab_size=151936,
-        hidden_size=896,
-        intermediate_size=4864,
-        num_hidden_layers=24,
-        num_attention_heads=14,
-        num_key_value_heads=2,
-        rms_norm_eps=1e-6,
-        rope_theta=1_000_000.0,
-        max_position_embeddings=32768,
-        tie_word_embeddings=True,
-        qkv_bias=True,
-    ),
-    "qwen/qwen2.5-1.5b": ModelConfig(
-        model_type="qwen2",
-        vocab_size=151936,
-        hidden_size=1536,
-        intermediate_size=8960,
-        num_hidden_layers=28,
-        num_attention_heads=12,
-        num_key_value_heads=2,
-        rms_norm_eps=1e-6,
-        rope_theta=1_000_000.0,
-        max_position_embeddings=32768,
-        tie_word_embeddings=True,
-        qkv_bias=True,
-    ),
-    "qwen/qwen2.5-3b": ModelConfig(
-        model_type="qwen2",
-        vocab_size=151936,
-        hidden_size=2048,
-        intermediate_size=11008,
-        num_hidden_layers=36,
-        num_attention_heads=16,
-        num_key_value_heads=2,
-        rms_norm_eps=1e-6,
-        rope_theta=1_000_000.0,
-        max_position_embeddings=32768,
-        tie_word_embeddings=True,
-        qkv_bias=True,
-    ),
-    "qwen/qwen2.5-7b": ModelConfig(
-        model_type="qwen2",
-        vocab_size=152064,
-        hidden_size=3584,
-        intermediate_size=18944,
-        num_hidden_layers=28,
-        num_attention_heads=28,
-        num_key_value_heads=4,
-        rms_norm_eps=1e-6,
-        rope_theta=1_000_000.0,
-        max_position_embeddings=32768,
-        tie_word_embeddings=False,
-        qkv_bias=True,
-    ),
-    "meta-llama/llama-3.2-1b": ModelConfig(
-        model_type="llama",
-        vocab_size=128256,
-        hidden_size=2048,
-        intermediate_size=8192,
-        num_hidden_layers=16,
-        num_attention_heads=32,
-        num_key_value_heads=8,
-        rms_norm_eps=1e-5,
-        rope_theta=500000.0,
-        max_position_embeddings=131072,
-        tie_word_embeddings=True,
-        qkv_bias=False,
-        rope_scaling={
-            "factor": 32.0,
-            "high_freq_factor": 4.0,
-            "low_freq_factor": 1.0,
-            "original_max_position_embeddings": 8192,
-            "rope_type": "llama3",
-        },
-    ),
-    "meta-llama/llama-3.2-3b": ModelConfig(
-        model_type="llama",
-        vocab_size=128256,
-        hidden_size=3072,
-        intermediate_size=8192,
-        num_hidden_layers=28,
-        num_attention_heads=24,
-        num_key_value_heads=8,
-        rms_norm_eps=1e-5,
-        rope_theta=500000.0,
-        max_position_embeddings=131072,
-        tie_word_embeddings=True,
-        qkv_bias=False,
-        rope_scaling={
-            "factor": 32.0,
-            "high_freq_factor": 4.0,
-            "low_freq_factor": 1.0,
-            "original_max_position_embeddings": 8192,
-            "rope_type": "llama3",
-        },
-    ),
 }
-

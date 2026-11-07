@@ -225,13 +225,13 @@ def load_hf_weights(
     dtype: jnp.dtype = jnp.bfloat16,
     param_dtype: jnp.dtype = jnp.bfloat16,
     precision: str = "bf16",
-    empty_init: bool | None = None,
+    empty_init: bool = True,
     strict: bool = True,
 ) -> CausalLM:
     """Instantiate a `CausalLM` and load Hugging Face safetensors weights from local path or Hub.
 
-    Supports on-the-fly INT8 quantization during loading to allow 7B models to fit
-    on memory-constrained TPUs (e.g. TPU v5e with 16GB HBM).
+    Defaults to `empty_init=True` so random initial weights are never allocated on device HBM
+    before being overwritten by the checkpoint tensors.
     """
     path = Path(model_or_path)
     if not path.exists():
@@ -245,10 +245,6 @@ def load_hf_weights(
 
     if config is None:
         config = ModelConfig.from_hf_config(path)
-
-    if empty_init is None:
-        # Use empty_init for INT8 or large models (>=28 layers like 7B) to avoid 16GB unquantized allocations
-        empty_init = (precision.lower() == "int8") or (config.num_hidden_layers >= 28)
 
     model = CausalLM(
         config,
