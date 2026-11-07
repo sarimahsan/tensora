@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from tensora.runtime import apply_jax_compat_shims
+
+apply_jax_compat_shims()
+
 from flax import nnx
 import jax
 import jax.numpy as jnp

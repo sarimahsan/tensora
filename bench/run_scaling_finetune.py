@@ -26,13 +26,14 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+# Block torch_tpu / torch_xla BEFORE importing jax, transformers, or datasets
+from tensora.runtime import disable_torch_tpu, init_devices
+
+disable_torch_tpu()
+
 import jax
 import jax.numpy as jnp
 import numpy as np
-from transformers import AutoTokenizer
-
-from tensora import disable_torch_tpu
-disable_torch_tpu()
 
 from tensora.data.dataset import format_instruction_prompt, load_sql_dataset, tokenize_pairs
 from tensora.data.packer import create_packed_batches
@@ -93,10 +94,14 @@ def run_scaling_experiment(
     lora_r: int = 16,
     lora_alpha: float = 32.0,
     gradient_checkpointing: bool | None = None,
+    kill_stale: bool = False,
+    reexec_on_kill: bool = False,
     export_dir: str = "saved_adapters/scaled_sql_adapter",
 ) -> None:
     """Execute end-to-end scaling fine-tuning run on TPU."""
-    devices = jax.devices()
+    devices = init_devices(kill_stale=kill_stale, reexec_on_kill=reexec_on_kill)
+    from transformers import AutoTokenizer
+
     print("=" * 70)
     print("Tensora: Large Model Scaling & Fine-Tuning Benchmark")
     print("=" * 70)
@@ -266,6 +271,13 @@ if __name__ == "__main__":
         action="store_false",
         help="Explicitly disable gradient checkpointing.",
     )
+    parser.add_argument(
+        "--kill-stale",
+        dest="kill_stale",
+        action="store_true",
+        default=False,
+        help="Kill stale background processes holding the TPU lock and re-exec cleanly.",
+    )
     args = parser.parse_args()
 
     run_scaling_experiment(
@@ -276,6 +288,8 @@ if __name__ == "__main__":
         seq_len=args.seq_len,
         learning_rate=args.lr,
         gradient_checkpointing=args.gradient_checkpointing,
+        kill_stale=args.kill_stale,
+        reexec_on_kill=True,
         export_dir=args.export_dir,
     )
 
