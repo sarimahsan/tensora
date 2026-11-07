@@ -205,6 +205,26 @@ def init_devices(
     apply_jax_compat_shims()
     import jax
 
+    # Proactively clear stale non-kernel TPU holders BEFORE JAX attempts backend initialization,
+    # so `jax.devices()` can succeed on the first try in-process without caching a backend error.
+    if kill_stale:
+        pre_holders = _tpu_holders(include_parent=False)
+        if pre_holders:
+            pre_targets = {
+                pid
+                for pid in pre_holders
+                if allow_kill_kernel or not _is_notebook_kernel(pid)
+            }
+            pre_killed = False
+            for pid in sorted(pre_targets):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    pre_killed = True
+                except OSError:
+                    pass
+            if pre_killed:
+                time.sleep(0.5)
+
     try:
         return list(jax.devices())
     except RuntimeError as e:
