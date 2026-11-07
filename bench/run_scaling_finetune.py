@@ -32,6 +32,7 @@ from tensora.runtime import apply_jax_compat_shims, disable_torch_tpu, init_devi
 disable_torch_tpu()
 apply_jax_compat_shims()
 
+from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -47,13 +48,21 @@ from tensora.quant.metrics import format_memory_report, measure_model_memory
 from tensora.train.trainer import Trainer, TrainingConfig
 
 
+@nnx.jit
+def _jit_next_token(model: Any, padded_ids: jax.Array, last_pos: jax.Array) -> jax.Array:
+    """Compiled fixed-shape greedy next-token predictor (zero recompilation across tokens/samples)."""
+    logits, _ = model(padded_ids)
+    return jnp.argmax(logits[0, last_pos, :])
+
+
 def evaluate_zero_shot_sql(
     model: Any,
     tokenizer: Any,
     test_pairs: list[tuple[str, str]],
     max_new_tokens: int = 48,
+    eval_seq_len: int = 256,
 ) -> float:
-    """Evaluate SQL query generation on a held-out test split."""
+    """Evaluate SQL query generation on a held-out test split using static-shape JIT decoding."""
     correct_syntax = 0
     total = len(test_pairs)
 
@@ -65,28 +74,38 @@ def evaluate_zero_shot_sql(
         elif isinstance(candidate, (list, tuple, set)):
             eos_ids.update(int(x) for x in candidate if x is not None)
 
-    print(f"\n--- Evaluating on {total} held-out SQL prompts ---")
+    print(f"\n--- Evaluating on {total} held-out SQL prompts (static-shape JIT decode, len={eval_seq_len}) ---")
     for i, (prompt, target_sql) in enumerate(test_pairs[:total]):
-        input_ids = jnp.asarray([tokenizer.encode(prompt, add_special_tokens=False)], dtype=jnp.int32)
-        # Greedy generation
-        curr_ids = input_ids
-        for _ in range(max_new_tokens):
-            logits, _ = model(curr_ids)
-            next_token = int(jnp.argmax(logits[0, -1, :]))
-            curr_ids = jnp.concatenate([curr_ids, jnp.asarray([[next_token]], dtype=jnp.int32)], axis=1)
-            if next_token in eos_ids:
-                break
+        print(f"  [Eval {i+1}/{total}] Generating SQL completion...", end="\r", flush=True)
+        prompt_tokens = tokenizer.encode(prompt, add_special_tokens=False)
+        max_prompt = eval_seq_len - max_new_tokens - 1
+        if len(prompt_tokens) > max_prompt:
+            prompt_tokens = prompt_tokens[:max_prompt]
 
-        generated_text = tokenizer.decode(curr_ids[0][input_ids.shape[1]:], skip_special_tokens=True).strip()
+        buf = np.zeros((1, eval_seq_len), dtype=np.int32)
+        cur_len = len(prompt_tokens)
+        buf[0, :cur_len] = prompt_tokens
+        generated_ids: list[int] = []
+
+        for _ in range(max_new_tokens):
+            next_tok_arr = _jit_next_token(
+                model,
+                jnp.asarray(buf, dtype=jnp.int32),
+                jnp.asarray(cur_len - 1, dtype=jnp.int32),
+            )
+            next_token = int(jax.device_get(next_tok_arr))
+            generated_ids.append(next_token)
+            if next_token in eos_ids or cur_len >= eval_seq_len:
+                break
+            buf[0, cur_len] = next_token
+            cur_len += 1
+
+        generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
         is_sql = "SELECT" in generated_text.upper() and "FROM" in generated_text.upper()
         if is_sql:
             correct_syntax += 1
 
-        if i < 3:
-            print(f"Sample {i+1}:")
-            print(f"  Target   : {target_sql[:60]}...")
-            print(f"  Generated: {generated_text[:60]}...")
-            print(f"  Valid SQL Syntax: {is_sql}")
+        print(f"  [Eval {i+1}/{total}] Valid SQL: {is_sql} | Output: {generated_text[:50]}...")
 
     accuracy = (correct_syntax / float(total)) * 100.0
     print(f"SQL Syntax Success Rate: {accuracy:.1f}% ({correct_syntax}/{total})")
@@ -107,6 +126,8 @@ def run_scaling_experiment(
     lora_plus_ratio: float = 1.0,
     act_quant: bool = False,
     quant_type: str = "nf4",
+    eval_samples: int = 5,
+    skip_eval: bool = False,
     gradient_checkpointing: bool | None = None,
     kill_stale: bool = False,
     reexec_on_kill: bool = False,
@@ -227,8 +248,12 @@ def run_scaling_experiment(
     print(f"Constructed {len(packed_batches)} packed batches of length {seq_len}.")
 
     # 5. Pre-Fine-Tuning Evaluation
-    print("\n5. Running Pre-Fine-Tuning Zero-Shot Baseline...")
-    pre_acc = evaluate_zero_shot_sql(model, tokenizer, eval_pairs[:10])
+    pre_acc = 0.0
+    if not skip_eval and eval_samples > 0:
+        print("\n5. Running Pre-Fine-Tuning Zero-Shot Baseline...")
+        pre_acc = evaluate_zero_shot_sql(model, tokenizer, eval_pairs[:eval_samples])
+    else:
+        print("\n5. Skipping Pre-Fine-Tuning Zero-Shot Baseline (--skip_eval).")
 
     # 6. Fine-Tuning Loop
     print(f"\n6. Starting Live Training on Cloud TPU ({num_steps} steps)...")
@@ -281,9 +306,12 @@ def run_scaling_experiment(
     print("=" * 70)
 
     # 7. Post-Fine-Tuning Evaluation
-    print("\n7. Running Post-Fine-Tuning Evaluation...")
-    post_acc = evaluate_zero_shot_sql(model, tokenizer, eval_pairs[:10])
-    print(f"\nTask Quality Improvement: {pre_acc:.1f}% -> {post_acc:.1f}% SQL Syntax Success!")
+    if not skip_eval and eval_samples > 0:
+        print("\n7. Running Post-Fine-Tuning Evaluation...")
+        post_acc = evaluate_zero_shot_sql(model, tokenizer, eval_pairs[:eval_samples])
+        print(f"\nTask Quality Improvement: {pre_acc:.1f}% -> {post_acc:.1f}% SQL Syntax Success!")
+    else:
+        print("\n7. Skipping Post-Fine-Tuning Evaluation (--skip_eval).")
 
     # 8. Export Adapter
     out_dir = Path(export_dir)
@@ -330,6 +358,18 @@ if __name__ == "__main__":
         default="nf4",
         help="4-bit quantization mode when --precision int4: 'int4' (MXU-native blocked) or 'nf4'.",
     )
+    parser.add_argument(
+        "--eval_samples",
+        type=int,
+        default=5,
+        help="Number of samples for zero-shot pre/post evaluation (default: 5).",
+    )
+    parser.add_argument(
+        "--skip_eval",
+        action="store_true",
+        default=False,
+        help="Skip zero-shot SQL evaluation and proceed directly to training.",
+    )
     parser.add_argument("--export_dir", default="saved_adapters/scaled_sql_adapter", help="Adapter export path.")
     parser.add_argument(
         "--gradient_checkpointing",
@@ -365,6 +405,8 @@ if __name__ == "__main__":
         lora_plus_ratio=args.lora_plus_ratio,
         act_quant=args.w8a8,
         quant_type=args.quant_type,
+        eval_samples=args.eval_samples,
+        skip_eval=args.skip_eval,
         gradient_checkpointing=args.gradient_checkpointing,
         kill_stale=args.kill_stale,
         reexec_on_kill=True,

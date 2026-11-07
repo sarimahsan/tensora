@@ -187,8 +187,13 @@ class GroupedQueryAttention(nnx.Module):
             kv_len = q_len
 
         # Fast path: Tiled Online-Softmax GQA FlashAttention (O(S) memory, zero repeat_kv)
-        # Used during training and long-sequence prefill when KV cache is not active.
-        if layer_cache is None and self.use_flash_attention and q_len >= 64:
+        # Used during fixed-shape training and block-aligned prefill when KV cache is not active.
+        if (
+            layer_cache is None
+            and self.use_flash_attention
+            and q_len >= 64
+            and q_len % 32 == 0
+        ):
             attn_out = flash_gqa_attention(
                 q,
                 k_full,

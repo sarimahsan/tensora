@@ -440,8 +440,27 @@ def flash_gqa_attention(
     eff_block_q = _choose_block_size(q_len, block_q)
     eff_block_kv = _choose_block_size(kv_len, block_kv)
 
+    # Guard against prime or odd sequence lengths falling back to tiny tile sizes (e.g. block=1):
+    # Right-pad sequence dimension to a clean multiple of target block size; causal masking
+    # (q_pos >= k_pos) guarantees real tokens < q_len never attend to padded future positions >= q_len.
+    pad_len = 0
+    if q_len == kv_len and (eff_block_q < min(16, q_len) or eff_block_kv < min(16, kv_len)):
+        target_tile = min(block_q, block_kv)
+        padded_len = ((q_len + target_tile - 1) // target_tile) * target_tile
+        pad_len = padded_len - q_len
+        q = jnp.pad(q, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+        k = jnp.pad(k, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+        v = jnp.pad(v, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+        if segment_ids is not None:
+            segment_ids = jnp.pad(segment_ids, ((0, 0), (0, pad_len)), constant_values=0)
+        eff_block_q = target_tile
+        eff_block_kv = target_tile
+
+    eff_q_len = q.shape[1]
+    eff_kv_len = k.shape[1]
+
     # Transpose Q to (B, H_kv, G, Q_len, D) and K, V to (B, H_kv, KV_len, D)
-    q_grouped = q.reshape(batch_size, q_len, num_kv_heads, group_size, head_dim).transpose(
+    q_grouped = q.reshape(batch_size, eff_q_len, num_kv_heads, group_size, head_dim).transpose(
         0, 2, 3, 1, 4
     )
     k_heads = jnp.transpose(k, (0, 2, 1, 3))
@@ -466,9 +485,12 @@ def flash_gqa_attention(
     )
 
     # Transpose back from (B, H_kv, G, Q_len, D) to (B, Q_len, num_heads, D)
-    return out_grouped.transpose(0, 3, 1, 2, 4).reshape(
-        batch_size, q_len, num_heads, head_dim
+    out = out_grouped.transpose(0, 3, 1, 2, 4).reshape(
+        batch_size, eff_q_len, num_heads, head_dim
     )
+    if pad_len > 0:
+        out = out[:, :q_len, :, :]
+    return out
 
 
 __all__ = [
