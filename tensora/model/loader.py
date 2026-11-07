@@ -124,8 +124,16 @@ def load_hf_state_dict(
                 state_dict.pop("lm_head.weight", None)
     else:
         assert model.lm_head is not None
-        lm_w = _get("lm_head.weight")
-        model.lm_head.kernel.value = jnp.swapaxes(lm_w, 0, 1)
+        raw_lm = _get_raw("lm_head.weight")
+        if isinstance(raw_lm, np.ndarray):
+            lm_kernel = np.swapaxes(raw_lm, 0, 1)
+        else:
+            lm_kernel = jnp.swapaxes(_to_jax_array(raw_lm, target_dtype), 0, 1)
+
+        if is_int8:
+            model.lm_head = QuantizedLinear.from_kernel(lm_kernel, compute_dtype=target_dtype)
+        else:
+            model.lm_head.kernel.value = _to_jax_array(lm_kernel, target_dtype)
 
     if strict:
         remaining = set(state_dict.keys()) if isinstance(state_dict, dict) else set(state_dict.keys()) - used_keys

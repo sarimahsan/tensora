@@ -145,7 +145,13 @@ class DecoderLayer(nnx.Module):
         return hidden_states, updated_cache
 
 
-@nnx.remat
+try:
+    _remat_layer_decorator = nnx.remat(policy=jax.checkpoint_policies.nothing_saveable)
+except TypeError:
+    _remat_layer_decorator = nnx.remat
+
+
+@_remat_layer_decorator
 def _remat_layer_forward(
     layer: DecoderLayer,
     hidden_states: jax.Array,

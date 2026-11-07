@@ -82,3 +82,4 @@ def test_init_devices_protects_notebook_kernel_by_default() -> None:
         with pytest.warns(RuntimeWarning, match="ipykernel"), pytest.raises(TPUBusyError):
             init_devices(kill_stale=True, allow_kill_kernel=False)
         mock_kill.assert_not_called()
+

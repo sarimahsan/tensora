@@ -45,6 +45,67 @@ def dequantize_weight_int8(
     return qweight.astype(dtype) * scale.astype(dtype)
 
 
+def _dot_int8(
+    lhs: jax.Array,
+    rhs_int8: jax.Array,
+    rhs_contract_dim: int,
+    dtype: jnp.dtype,
+) -> jax.Array:
+    """Multiply float `lhs` with int8 `rhs_int8` along `rhs_contract_dim` without materializing float weights."""
+    dnums = (((lhs.ndim - 1,), (rhs_contract_dim,)), ((), ()))
+    try:
+        return jax.lax.dot_general(
+            lhs,
+            rhs_int8,
+            dimension_numbers=dnums,
+            preferred_element_type=dtype,
+        )
+    except TypeError:
+        return jax.lax.dot_general(
+            lhs,
+            rhs_int8.astype(dtype),
+            dimension_numbers=dnums,
+            preferred_element_type=dtype,
+        )
+
+
+@jax.custom_vjp
+def _int8_linear_apply(x: jax.Array, qweight: jax.Array, scale: jax.Array) -> jax.Array:
+    """Memory-efficient INT8 linear projection: (x @ qweight) * scale with custom VJP.
+
+    Prevents JAX autodiff and remat partial evaluation from hoisting and saving dequantized
+    bfloat16 weight matrices (`qweight.astype(bf16) * scale`) across all layers in HBM.
+    """
+    target_dtype = x.dtype
+    out = _dot_int8(x, qweight, rhs_contract_dim=0, dtype=target_dtype)
+    return out * scale.astype(target_dtype)
+
+
+def _int8_linear_fwd(
+    x: jax.Array,
+    qweight: jax.Array,
+    scale: jax.Array,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    y = _int8_linear_apply(x, qweight, scale)
+    # Save only the frozen int8 qweight and 1D scale references (0 bytes of extra HBM!)
+    return y, (qweight, scale)
+
+
+def _int8_linear_bwd(
+    res: tuple[jax.Array, jax.Array],
+    g: jax.Array,
+) -> tuple[jax.Array, None, None]:
+    qweight, scale = res
+    target_dtype = g.dtype
+    g_scaled = g * scale.astype(target_dtype)
+    # Contract last axis of g_scaled (out_features) with axis 1 of qweight (out_features)
+    dx = _dot_int8(g_scaled, qweight, rhs_contract_dim=1, dtype=target_dtype)
+    return dx, None, None
+
+
+_int8_linear_apply.defvjp(_int8_linear_fwd, _int8_linear_bwd)
+
+
 class QuantizedLinear(nnx.Module):
     """Linear layer storing frozen base weights in INT8 with per-channel scales.
 
@@ -124,9 +185,7 @@ class QuantizedLinear(nnx.Module):
 
     def __call__(self, x: jax.Array) -> jax.Array:
         target_dtype = x.dtype
-        # On-the-fly dequantization: XLA fuses dequant + matmul
-        w = self.qweight.value.astype(target_dtype) * self.scale.value.astype(target_dtype)
-        y = jnp.matmul(x, w, precision=jax.lax.Precision.HIGHEST)
+        y = _int8_linear_apply(x, self.qweight.value, self.scale.value)
         if self.bias is not None:
             y = y + self.bias.value.astype(target_dtype)
         return y
