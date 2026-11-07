@@ -12,6 +12,7 @@ from tensora.model.attention import (
 )
 from tensora.model.config import MODEL_PRESETS, ModelConfig
 from tensora.model.decoder import CausalLM, DecoderLayer, RMSNorm, SwiGLUMLP
+from tensora.model.flash_attention import flash_gqa_attention
 from tensora.model.loader import (
     export_hf_state_dict,
     load_from_pytorch_model,
@@ -44,6 +45,7 @@ __all__ = [
     "compute_inv_freq",
     "compute_rope_cos_sin",
     "export_hf_state_dict",
+    "flash_gqa_attention",
     "load_from_pytorch_model",
     "load_hf_state_dict",
     "load_hf_weights",

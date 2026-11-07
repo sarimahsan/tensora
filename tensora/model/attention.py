@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 
 from tensora.model.config import ModelConfig
+from tensora.model.flash_attention import flash_gqa_attention
 from tensora.model.rope import apply_rotary_pos_emb
 
 
@@ -82,6 +83,8 @@ class GroupedQueryAttention(nnx.Module):
         self.num_kv_groups = config.num_key_value_groups
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.dtype = dtype
+        self.use_flash_attention = True
+        self.flash_block_size = 128
 
         q_out = self.num_heads * self.head_dim
         kv_out = self.num_kv_heads * self.head_dim
@@ -183,19 +186,35 @@ class GroupedQueryAttention(nnx.Module):
             v_full = v
             kv_len = q_len
 
-        # Expand KV heads for GQA: (B, kv_len, num_heads, head_dim)
-        k_expanded = repeat_kv(k_full, self.num_kv_groups)
-        v_expanded = repeat_kv(v_full, self.num_kv_groups)
+        # Fast path: Tiled Online-Softmax GQA FlashAttention (O(S) memory, zero repeat_kv)
+        # Used during training and long-sequence prefill when KV cache is not active.
+        if layer_cache is None and self.use_flash_attention and q_len >= 64:
+            attn_out = flash_gqa_attention(
+                q,
+                k_full,
+                v_full,
+                segment_ids=segment_ids,
+                scale=self.scale,
+                block_q=self.flash_block_size,
+                block_kv=self.flash_block_size,
+            )
+            attn_out = attn_out.reshape(batch_size, q_len, self.num_heads * self.head_dim)
+            return self.o_proj(attn_out), updated_cache
 
-        # Transpose to (B, num_heads, seq_len, head_dim)
-        q_t = jnp.transpose(q, (0, 2, 1, 3))
-        k_t = jnp.transpose(k_expanded, (0, 2, 1, 3))
-        v_t = jnp.transpose(v_expanded, (0, 2, 1, 3))
+        # Zero-copy group-broadcast GQA for short sequences and KV-cached autoregressive decode:
+        # Reshape Q to (B, H_kv, G, q_len, head_dim) and keep K, V as (B, H_kv, 1, kv_len, head_dim)
+        # so K and V are broadcast across the GQA group dimension without `repeat_kv` copies.
+        q_grouped = jnp.transpose(
+            q.reshape(batch_size, q_len, self.num_kv_heads, self.num_kv_groups, self.head_dim),
+            (0, 2, 3, 1, 4),
+        )
+        k_t = jnp.transpose(k_full, (0, 2, 1, 3))[:, :, None, :, :]
+        v_t = jnp.transpose(v_full, (0, 2, 1, 3))[:, :, None, :, :]
 
         # Compute attention logits in float32 for numerical stability & HF parity
         attn_weights = (
             jnp.matmul(
-                q_t.astype(jnp.float32),
+                q_grouped.astype(jnp.float32),
                 jnp.swapaxes(k_t.astype(jnp.float32), -1, -2),
                 precision=jax.lax.Precision.HIGHEST,
             )
@@ -208,8 +227,10 @@ class GroupedQueryAttention(nnx.Module):
             segment_ids=segment_ids,
             cache_index=cache_index if layer_cache is not None else None,
         )
+        # Broadcast mask (B or 1, 1, q_len, kv_len) -> (B or 1, 1, 1, q_len, kv_len)
+        mask_5d = mask[:, :, None, :, :]
         mask_value = jnp.finfo(jnp.float32).min
-        attn_weights = jnp.where(mask, attn_weights, mask_value)
+        attn_weights = jnp.where(mask_5d, attn_weights, mask_value)
 
         # Softmax in float32, then cast back to activation dtype (matches HF transformers)
         attn_probs = jax.nn.softmax(attn_weights, axis=-1).astype(hidden_states.dtype)
@@ -220,8 +241,8 @@ class GroupedQueryAttention(nnx.Module):
             precision=jax.lax.Precision.HIGHEST,
         ).astype(hidden_states.dtype)
 
-        # Reshape back to (B, q_len, num_heads * head_dim)
-        attn_output = jnp.transpose(attn_output, (0, 2, 1, 3)).reshape(
+        # Reshape back from (B, H_kv, G, q_len, head_dim) to (B, q_len, num_heads * head_dim)
+        attn_output = jnp.transpose(attn_output, (0, 3, 1, 2, 4)).reshape(
             batch_size, q_len, self.num_heads * self.head_dim
         )
         output = self.o_proj(attn_output)

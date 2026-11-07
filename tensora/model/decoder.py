@@ -243,6 +243,17 @@ class CausalLM(nnx.Module):
         """Disable gradient checkpointing."""
         self.gradient_checkpointing = False
 
+    def flash_attention_enable(self, block_size: int = 128) -> None:
+        """Enable Tiled Online-Softmax GQA FlashAttention across all decoder layers."""
+        for layer in self.layers:
+            layer.self_attn.use_flash_attention = True
+            layer.self_attn.flash_block_size = block_size
+
+    def flash_attention_disable(self) -> None:
+        """Disable FlashAttention and fall back to dense group-broadcast attention."""
+        for layer in self.layers:
+            layer.self_attn.use_flash_attention = False
+
     def _resolve_positions(
         self,
         batch_size: int,
