@@ -164,3 +164,4 @@ def test_causal_lm_flash_attention_matches_dense() -> None:
     np.testing.assert_allclose(
         np.asarray(logits_flash), np.asarray(logits_dense), atol=1e-4, rtol=1e-4
     )
+
