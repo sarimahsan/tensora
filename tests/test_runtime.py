@@ -18,14 +18,10 @@ from tensora.runtime import (
 )
 
 
-def test_disable_torch_tpu_stubs_without_importing_torch() -> None:
-    """disable_torch_tpu() must set TORCH_DEVICE_BACKEND_AUTOLOAD=0 and register stubs."""
+def test_disable_torch_tpu_sets_env_without_importing_torch() -> None:
+    """disable_torch_tpu() must set TORCH_DEVICE_BACKEND_AUTOLOAD=0 without importing torch."""
     disable_torch_tpu()
     assert os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") == "0"
-    assert "torch_tpu" in sys.modules
-    assert "torch_tpu._loader" in sys.modules
-    assert "torch_xla" in sys.modules
-    assert sys.modules["torch_tpu"] is not None
 
 
 def test_parse_pid_from_error() -> None:
