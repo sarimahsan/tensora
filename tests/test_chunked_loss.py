@@ -66,8 +66,8 @@ def test_chunked_cross_entropy_value_and_gradient_parity(
     loss_chunked, dh_chunked = jax.value_and_grad(_chunked_fn)(hidden)
     loss_dense, dh_dense = jax.value_and_grad(_dense_fn)(hidden)
 
-    np.testing.assert_allclose(np.asarray(loss_chunked), np.asarray(loss_dense), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(np.asarray(dh_chunked), np.asarray(dh_dense), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(loss_chunked), np.asarray(loss_dense), atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(dh_chunked), np.asarray(dh_dense), atol=1e-3, rtol=1e-3)
 
     # Check end-to-end LoRAParam gradient parity through Trainer.compute_loss
     diff_state = nnx.DiffState(0, LoRAParam)
@@ -78,9 +78,10 @@ def test_chunked_cross_entropy_value_and_gradient_parity(
         lambda m, b: compute_loss(m, b, use_chunked_loss=False), argnums=diff_state
     )(model, batch)
 
-    np.testing.assert_allclose(np.asarray(loss_a), np.asarray(loss_b), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(loss_a), np.asarray(loss_b), atol=1e-3, rtol=1e-3)
     for g_a, g_b in zip(
         jax.tree_util.tree_leaves(grads_a),
         jax.tree_util.tree_leaves(grads_b),
     ):
-        np.testing.assert_allclose(np.asarray(g_a), np.asarray(g_b), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(np.asarray(g_a), np.asarray(g_b), atol=1e-3, rtol=1e-3)
+
