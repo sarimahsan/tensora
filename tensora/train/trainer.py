@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 from typing import Any, Callable
 
@@ -31,43 +32,86 @@ class TrainingConfig:
     lora_plus_ratio: float = 1.0  # LoRA+ (ICML 2024): lr_B = lora_plus_ratio * lr_A (e.g. 16.0)
 
 
+def _model_has_pissa(model: CausalLM) -> bool:
+    """Return True if any adapter layer in `model` uses PiSSA initialization."""
+    for layer in getattr(model, "layers", []):
+        for group in (getattr(layer, "self_attn", None), getattr(layer, "mlp", None)):
+            if group is None:
+                continue
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+                mod = getattr(group, proj, None)
+                if getattr(mod, "init_mode", None) == "pissa":
+                    return True
+    return False
+
+
 def create_optimizer(
     model: CausalLM,
     config: TrainingConfig,
 ) -> tuple[nnx.Optimizer, optax.Schedule]:
-    """Create Optax AdamW optimizer tracking only `LoRAParam` variables (with LoRA+ support)."""
+    """Create Optax AdamW optimizer tracking only `LoRAParam` variables (with LoRA+ / PiSSA / DoRA support)."""
     warmup_steps = min(config.warmup_steps, max(0, config.total_steps - 1))
     decay_steps = max(config.total_steps, warmup_steps + 1)
-    init_lr = config.learning_rate / float(warmup_steps + 1)
+    has_pissa = _model_has_pissa(model)
 
-    schedule_a = optax.warmup_cosine_decay_schedule(
-        init_value=init_lr,
-        peak_value=config.learning_rate,
-        warmup_steps=warmup_steps,
-        decay_steps=decay_steps,
-        end_value=config.min_learning_rate,
-    )
+    # In PiSSA, A_0 and B_0 hold pre-trained principal singular components (non-zero),
+    # so decaying them toward 0 with AdamW weight decay would erase pre-trained singular values.
+    eff_wd = 0.0 if has_pissa else config.weight_decay
 
     if abs(config.lora_plus_ratio - 1.0) <= 1e-6:
-        tx = optax.chain(
-            optax.clip_by_global_norm(config.max_grad_norm),
-            optax.adamw(learning_rate=schedule_a, weight_decay=config.weight_decay),
-        )
-    else:
-        # LoRA+ asymmetric learning rate: scale learning rate of lora_b / dora_magnitude by lora_plus_ratio
-        ratio = float(config.lora_plus_ratio)
-        schedule_b = optax.warmup_cosine_decay_schedule(
-            init_value=init_lr * ratio,
-            peak_value=config.learning_rate * ratio,
+        init_lr = config.learning_rate / float(warmup_steps + 1)
+        schedule_a = optax.warmup_cosine_decay_schedule(
+            init_value=init_lr,
+            peak_value=config.learning_rate,
             warmup_steps=warmup_steps,
             decay_steps=decay_steps,
-            end_value=config.min_learning_rate * ratio,
+            end_value=config.min_learning_rate,
+        )
+        tx = optax.chain(
+            optax.clip_by_global_norm(config.max_grad_norm),
+            optax.adamw(learning_rate=schedule_a, weight_decay=eff_wd),
+        )
+    else:
+        # LoRA+ asymmetric learning rate: preserve geometric mean sqrt(lr_A * lr_B) == base_lr
+        # while maintaining lr_B / lr_A == eff_ratio so lr_B never explodes into unstable territory.
+        raw_ratio = float(config.lora_plus_ratio)
+        eff_ratio = min(raw_ratio, 2.0) if has_pissa else raw_ratio
+        base_lr = config.learning_rate * (0.5 if has_pissa else 1.0)
+        sqrt_r = math.sqrt(max(eff_ratio, 1.0))
+
+        lr_a = base_lr / sqrt_r
+        lr_b = base_lr * sqrt_r
+        init_lr_a = lr_a / float(warmup_steps + 1)
+        init_lr_b = lr_b / float(warmup_steps + 1)
+
+        schedule_a = optax.warmup_cosine_decay_schedule(
+            init_value=init_lr_a,
+            peak_value=lr_a,
+            warmup_steps=warmup_steps,
+            decay_steps=decay_steps,
+            end_value=config.min_learning_rate,
+        )
+        schedule_b = optax.warmup_cosine_decay_schedule(
+            init_value=init_lr_b,
+            peak_value=lr_b,
+            warmup_steps=warmup_steps,
+            decay_steps=decay_steps,
+            end_value=config.min_learning_rate * eff_ratio,
+        )
+        schedule_mag = optax.warmup_cosine_decay_schedule(
+            init_value=base_lr / float(warmup_steps + 1),
+            peak_value=base_lr,
+            warmup_steps=warmup_steps,
+            decay_steps=decay_steps,
+            end_value=config.min_learning_rate,
         )
 
         def _label_fn(params: Any) -> Any:
             def _map_path(path: tuple[Any, ...], _: Any) -> str:
                 path_str = "/".join(str(p) for p in path)
-                if "lora_b" in path_str or "dora_magnitude" in path_str:
+                if "dora_magnitude" in path_str:
+                    return "dora_mag"
+                if "lora_b" in path_str:
                     return "fast_b"
                 return "base_a"
 
@@ -77,8 +121,9 @@ def create_optimizer(
             optax.clip_by_global_norm(config.max_grad_norm),
             optax.multi_transform(
                 {
-                    "base_a": optax.adamw(learning_rate=schedule_a, weight_decay=config.weight_decay),
-                    "fast_b": optax.adamw(learning_rate=schedule_b, weight_decay=config.weight_decay),
+                    "base_a": optax.adamw(learning_rate=schedule_a, weight_decay=eff_wd),
+                    "fast_b": optax.adamw(learning_rate=schedule_b, weight_decay=eff_wd),
+                    "dora_mag": optax.adamw(learning_rate=schedule_mag, weight_decay=0.0),
                 },
                 _label_fn,
             ),
@@ -134,6 +179,8 @@ class Trainer:
             optimizer: nnx.Optimizer,
             batch: PackedBatch,
         ) -> jax.Array:
+            # Python body inside @nnx.jit only executes when JAX traces/compiles a new signature
+            self.compile_count += 1
             diff_state = nnx.DiffState(0, LoRAParam)
             grad_fn = nnx.value_and_grad(compute_loss, argnums=diff_state)
             loss, grads = grad_fn(model, batch)
@@ -158,11 +205,7 @@ class Trainer:
 
         if self.step_count == 0:
             # First step includes XLA graph compilation overhead
-            self.compile_count += 1
             self.total_compile_time = step_duration
-        elif step_duration > 3.0 * (self.step_times[1] if len(self.step_times) > 1 else 1.0):
-            # An unusually long step indicates recompilation
-            self.compile_count += 1
 
         self.step_count += 1
         return loss
