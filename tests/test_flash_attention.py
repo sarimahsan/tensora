@@ -166,3 +166,46 @@ def test_causal_lm_flash_attention_matches_dense() -> None:
         np.asarray(logits_flash), np.asarray(logits_dense), atol=1e-4, rtol=1e-4
     )
 
+
+def test_flash_gqa_prime_sequence_length_and_static_jit_decode() -> None:
+    """Prime sequence lengths (e.g. 131 > 128) must auto-pad instead of falling back to block_q=1,
+    and static-shape JIT decoding must match unpadded logits without recompiling per token."""
+    rng = np.random.default_rng(131)
+    # 1. Test flash_gqa_attention directly on a prime sequence length (131) with block_size=128
+    q = jnp.asarray(rng.standard_normal((1, 131, 4, 16), dtype=np.float32))
+    k = jnp.asarray(rng.standard_normal((1, 131, 2, 16), dtype=np.float32))
+    v = jnp.asarray(rng.standard_normal((1, 131, 2, 16), dtype=np.float32))
+
+    out_flash = flash_gqa_attention(q, k, v, block_q=128, block_kv=128)
+    out_ref = _dense_gqa_reference(q, k, v, None)
+    np.testing.assert_allclose(np.asarray(out_flash), np.asarray(out_ref), atol=1e-4, rtol=1e-4)
+
+    # 2. Verify static-shape JIT decode on CausalLM across growing lengths (129, 130, 131)
+    cfg = MODEL_PRESETS["tiny-qwen2"]
+    model = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=nnx.Rngs(9))
+
+    @nnx.jit
+    def _jit_logits_at(m: CausalLM, padded_ids: jax.Array, last_pos: jax.Array) -> jax.Array:
+        logits, _ = m(padded_ids)
+        return logits[0, last_pos, :]
+
+    tokens_full = rng.integers(1, cfg.vocab_size, size=(1, 135), dtype=np.int32)
+    for cur_len in (129, 130, 131):
+        sub_ids = jnp.asarray(tokens_full[:, :cur_len], dtype=jnp.int32)
+        ref_logits, _ = model(sub_ids)
+
+        padded = np.zeros((1, 256), dtype=np.int32)
+        padded[0, :cur_len] = tokens_full[0, :cur_len]
+        jit_last_logits = _jit_logits_at(
+            model,
+            jnp.asarray(padded, dtype=jnp.int32),
+            jnp.asarray(cur_len - 1, dtype=jnp.int32),
+        )
+        np.testing.assert_allclose(
+            np.asarray(jit_last_logits),
+            np.asarray(ref_logits[0, -1, :]),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+
