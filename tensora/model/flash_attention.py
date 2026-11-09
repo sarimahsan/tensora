@@ -131,6 +131,11 @@ def _flash_gqa_fwd_impl(
     q_tile_indices = jnp.arange(num_q_tiles, dtype=jnp.int32)
     kv_tile_indices = jnp.arange(num_kv_tiles, dtype=jnp.int32)
     mask_value = -1e30
+    dot_precision = (
+        jax.lax.Precision.HIGHEST
+        if q.dtype == jnp.float32
+        else jax.lax.Precision.DEFAULT
+    )
 
     def _scan_query_tile(
         carry_unused: None,
@@ -176,6 +181,7 @@ def _flash_gqa_fwd_impl(
                         "bhgqd,bhkd->bhgqk",
                         q_i,
                         k_j,
+                        precision=dot_precision,
                         preferred_element_type=jnp.float32,
                     )
                     * scale
@@ -193,6 +199,7 @@ def _flash_gqa_fwd_impl(
                     "bhgqk,bhkd->bhgqd",
                     p_ij.astype(v_j.dtype),
                     v_j,
+                    precision=dot_precision,
                     preferred_element_type=jnp.float32,
                 )
                 o_new = alpha[..., None] * o_prev + pv
@@ -294,6 +301,11 @@ def _flash_gqa_bwd(
 
     q_tile_indices = jnp.arange(num_q_tiles, dtype=jnp.int32)
     kv_tile_indices = jnp.arange(num_kv_tiles, dtype=jnp.int32)
+    dot_precision = (
+        jax.lax.Precision.HIGHEST
+        if q.dtype == jnp.float32
+        else jax.lax.Precision.DEFAULT
+    )
 
     dk_tiles_init = jnp.zeros_like(k_tiles, dtype=jnp.float32)
     dv_tiles_init = jnp.zeros_like(v_tiles, dtype=jnp.float32)
@@ -329,6 +341,7 @@ def _flash_gqa_bwd(
                         "bhgqd,bhkd->bhgqk",
                         q_i,
                         k_j,
+                        precision=dot_precision,
                         preferred_element_type=jnp.float32,
                     )
                     * scale
@@ -340,6 +353,7 @@ def _flash_gqa_bwd(
                     "bhgqk,bhgqd->bhkd",
                     p_ij.astype(do_i.dtype),
                     do_i,
+                    precision=dot_precision,
                     preferred_element_type=jnp.float32,
                 )
                 dv_next = dv_curr + dv_delta
@@ -348,6 +362,7 @@ def _flash_gqa_bwd(
                     "bhgqd,bhkd->bhgqk",
                     do_i,
                     v_j,
+                    precision=dot_precision,
                     preferred_element_type=jnp.float32,
                 )
                 ds_ij = p_ij * (dp_ij - delta_i[..., None]) * scale
@@ -356,12 +371,14 @@ def _flash_gqa_bwd(
                     "bhgqk,bhkd->bhgqd",
                     ds_ij.astype(k_j.dtype),
                     k_j,
+                    precision=dot_precision,
                     preferred_element_type=jnp.float32,
                 )
                 dk_delta = jnp.einsum(
                     "bhgqk,bhgqd->bhkd",
                     ds_ij.astype(q_i.dtype),
                     q_i,
+                    precision=dot_precision,
                     preferred_element_type=jnp.float32,
                 )
                 return dq_curr + dq_delta, dk_curr + dk_delta, dv_next
