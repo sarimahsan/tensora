@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from flax import nnx
 import jax
@@ -191,6 +191,24 @@ class Trainer:
             return loss
 
         self._jitted_step = _train_step
+
+        @nnx.jit
+        def _eval_step(model: CausalLM, batch: PackedBatch) -> jax.Array:
+            return compute_loss(model, batch, use_chunked_loss=False)
+
+        self._jitted_eval = _eval_step
+
+    def evaluate(self, eval_batches: Sequence[PackedBatch]) -> dict[str, float]:
+        """Compute average validation loss and perplexity across held-out packed batches."""
+        if not eval_batches:
+            return {"val_loss": 0.0, "perplexity": 1.0}
+        total_loss = 0.0
+        for batch in eval_batches:
+            loss_val = self._jitted_eval(self.model, batch)
+            total_loss += float(jax.device_get(loss_val))
+        avg_loss = total_loss / float(len(eval_batches))
+        ppl = float(math.exp(min(avg_loss, 50.0)))
+        return {"val_loss": avg_loss, "perplexity": ppl}
 
     def train_step(self, batch: PackedBatch) -> float:
         """Run a single training step on a packed batch, recording compile and step times."""

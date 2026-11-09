@@ -207,3 +207,59 @@ def test_peft_export_and_reload_roundtrip(tmp_path: Path) -> None:
         atol=1e-6,
     )
 
+
+def test_general_dataset_loader_and_trainer_evaluate(tmp_path: Path) -> None:
+    """General dataset loader must parse Alpaca, ChatML, and local JSONL; Trainer.evaluate computes loss and perplexity."""
+    from tensora.data.dataset import format_example_to_pair, load_finetune_dataset
+
+    # 1. Alpaca format
+    alpaca_row = {
+        "instruction": "Summarize relativity.",
+        "input": "Physics context",
+        "output": "Spacetime is dynamic.",
+    }
+    pair_alpaca = format_example_to_pair(alpaca_row)
+    assert pair_alpaca is not None
+    assert "### Instruction:\nSummarize relativity." in pair_alpaca[0]
+    assert pair_alpaca[1] == "Spacetime is dynamic."
+
+    # 2. ChatML format
+    chatml_row = {
+        "messages": [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "It is 4."},
+        ]
+    }
+    pair_chatml = format_example_to_pair(chatml_row)
+    assert pair_chatml is not None
+    assert "<|im_start|>user\nWhat is 2+2?<|im_end|>" in pair_chatml[0]
+    assert pair_chatml[1] == "It is 4."
+
+    # 3. Local JSONL file loading
+    jsonl_path = tmp_path / "custom_data.jsonl"
+    with open(jsonl_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(alpaca_row) + "\n")
+        f.write(json.dumps(chatml_row) + "\n")
+
+    loaded_pairs = load_finetune_dataset(str(jsonl_path), max_samples=10)
+    assert len(loaded_pairs) == 2
+
+    # 4. Trainer.evaluate
+    cfg = MODEL_PRESETS["tiny-qwen2"]
+    model = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=nnx.Rngs(10))
+    lora_cfg = LoRAConfig(r=4, lora_alpha=8.0, target_modules=["q_proj"])
+    inject_lora(model, lora_cfg)
+
+    batch = PackedBatch(
+        input_ids=jnp.ones((1, 16), dtype=jnp.int32),
+        labels=jnp.ones((1, 16), dtype=jnp.int32) * 2,
+        loss_mask=jnp.ones((1, 16), dtype=jnp.float32),
+        segment_ids=jnp.ones((1, 16), dtype=jnp.int32),
+    )
+    trainer = Trainer(model, TrainingConfig(learning_rate=1e-3, total_steps=5))
+    metrics = trainer.evaluate([batch])
+    assert "val_loss" in metrics and "perplexity" in metrics
+    assert metrics["val_loss"] > 0.0
+    assert metrics["perplexity"] >= 1.0
+
+
