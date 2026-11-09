@@ -90,9 +90,12 @@ def compute_pissa_svd_init(
 def _extract_base_weight_f32(base_linear: Any) -> jax.Array:
     """Reconstruct float32 weight matrix `(in_features, out_features)` from any base linear layer."""
     if hasattr(base_linear, "qweight") and hasattr(base_linear, "scale"):
-        return base_linear.qweight.value.astype(jnp.float32) * base_linear.scale.value.astype(
+        w = base_linear.qweight.value.astype(jnp.float32) * base_linear.scale.value.astype(
             jnp.float32
         )
+        if getattr(base_linear, "smooth_scale", None) is not None:
+            w = w / base_linear.smooth_scale.value.astype(jnp.float32)[:, None]
+        return w
     if hasattr(base_linear, "packed_qweight") and hasattr(base_linear, "scales"):
         from tensora.quant.int4 import dequantize_weight_int4
 
@@ -113,7 +116,10 @@ def _update_base_weight(base_linear: Any, new_weight: jax.Array) -> None:
     if hasattr(base_linear, "qweight") and hasattr(base_linear, "scale"):
         from tensora.quant.int8 import quantize_weight_int8
 
-        qw, sc = quantize_weight_int8(new_weight.astype(base_linear.compute_dtype), axis=0)
+        w_to_quant = new_weight
+        if getattr(base_linear, "smooth_scale", None) is not None:
+            w_to_quant = new_weight * base_linear.smooth_scale.value.astype(new_weight.dtype)[:, None]
+        qw, sc = quantize_weight_int8(w_to_quant.astype(base_linear.compute_dtype), axis=0)
         base_linear.qweight.value = qw
         base_linear.scale.value = sc
     elif hasattr(base_linear, "packed_qweight") and hasattr(base_linear, "scales"):

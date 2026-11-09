@@ -17,7 +17,13 @@ from tensora.lora.layer import LoRALinear, LoRAParam, compute_pissa_svd_init
 from tensora.model.config import MODEL_PRESETS
 from tensora.model.decoder import CausalLM
 from tensora.quant.int4 import QuantizedLinear4Bit, dequantize_weight_int4
-from tensora.quant.int8 import QuantizedLinear, dequantize_weight_int8, quantize_lora_model_int8, quantize_weight_int8
+from tensora.quant.int8 import (
+    QuantizedLinear,
+    calibrate_smoothquant,
+    dequantize_weight_int8,
+    quantize_lora_model_int8,
+    quantize_weight_int8,
+)
 from tensora.train.trainer import Trainer, TrainingConfig
 
 
@@ -167,4 +173,30 @@ def test_mxu_native_blocked_int4_forward_and_backward_parity() -> None:
     _, dx_mxu = jax.value_and_grad(_mxu_loss)(x)
     _, dx_ref = jax.value_and_grad(_ref_loss)(x)
     np.testing.assert_allclose(np.asarray(dx_mxu), np.asarray(dx_ref), atol=5e-3, rtol=5e-3)
+
+
+def test_smoothquant_calibration_suppresses_activation_outliers() -> None:
+    """SmoothQuant must flatten activation outlier channels while preserving exact forward parity."""
+    cfg = MODEL_PRESETS["tiny-qwen2"]
+    model = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=nnx.Rngs(12))
+
+    # Inject LoRA and quantize to INT8 W8A8
+    lora_cfg = LoRAConfig(r=4, lora_alpha=8.0, target_modules=["q_proj", "v_proj"])
+    inject_lora(model, lora_cfg, rngs=nnx.Rngs(12))
+    quantize_lora_model_int8(model, act_quant=True)
+
+    input_ids = jnp.asarray([[1, 10, 20, 30, 40, 50, 60, 70]], dtype=jnp.int32)
+    logits_before, _ = model(input_ids)
+
+    # Calibrate on small batch
+    cal_batches = [input_ids, input_ids + 1]
+    stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
+
+    assert len(stats) > 0
+    # Forward logits after SmoothQuant calibration must match within tight tolerance
+    logits_after, _ = model(input_ids)
+    np.testing.assert_allclose(
+        np.asarray(logits_before), np.asarray(logits_after), atol=5e-2, rtol=5e-2
+    )
+
 

@@ -104,10 +104,9 @@ def _w8a8_linear_bwd(
 ) -> tuple[jax.Array, None, None]:
     qweight, scale = res
     target_dtype = g.dtype
+    # Exact uncorrupted gradient: multiply float/bfloat16 incoming gradient directly with INT8 qweight on MXU
     g_scaled = g.astype(jnp.float32) * scale.astype(jnp.float32)
-    g_int8, g_act_scale = quantize_activation_int8(g_scaled)
-    dx_i32 = _dot_int8_w8a8(g_int8, qweight, rhs_contract_dim=1)
-    dx = (dx_i32.astype(jnp.float32) * g_act_scale.astype(jnp.float32)).astype(target_dtype)
+    dx = _dot_int8(g_scaled, qweight, rhs_contract_dim=1, dtype=target_dtype)
     return dx, None, None
 
 
@@ -189,6 +188,7 @@ class QuantizedLinear(nnx.Module):
         qweight: jax.Array | None = None,
         scale: jax.Array | None = None,
         bias: jax.Array | None = None,
+        smooth_scale: jax.Array | None = None,
         in_features: int | None = None,
         out_features: int | None = None,
         compute_dtype: jnp.dtype = jnp.bfloat16,
@@ -196,6 +196,9 @@ class QuantizedLinear(nnx.Module):
     ) -> None:
         self.compute_dtype = compute_dtype
         self.act_quant = act_quant
+        self.smooth_scale = nnx.Param(smooth_scale) if smooth_scale is not None else None
+        self._calibrating = False
+        self._act_max: jax.Array | None = None
 
         if base_linear is not None:
             kernel = base_linear.kernel.value
@@ -228,6 +231,7 @@ class QuantizedLinear(nnx.Module):
         cls,
         kernel: jax.Array | np.ndarray,
         bias: jax.Array | np.ndarray | None = None,
+        smooth_scale: jax.Array | np.ndarray | None = None,
         compute_dtype: jnp.dtype = jnp.bfloat16,
         act_quant: bool = False,
     ) -> QuantizedLinear:
@@ -241,15 +245,18 @@ class QuantizedLinear(nnx.Module):
             qweight = jnp.asarray(qweight_np)
             scale = jnp.asarray(scale_np, dtype=compute_dtype)
             bias_jax = jnp.asarray(bias, dtype=compute_dtype) if bias is not None else None
+            smooth_jax = jnp.asarray(smooth_scale, dtype=compute_dtype) if smooth_scale is not None else None
         else:
             qweight, scale = quantize_weight_int8(kernel, axis=0)
             bias_jax = bias.astype(compute_dtype) if bias is not None else None
+            smooth_jax = smooth_scale.astype(compute_dtype) if smooth_scale is not None else None
 
         return cls(
             base_linear=None,
             qweight=qweight,
             scale=scale,
             bias=bias_jax,
+            smooth_scale=smooth_jax,
             in_features=int(qweight.shape[0]),
             out_features=int(qweight.shape[1]),
             compute_dtype=compute_dtype,
@@ -257,11 +264,23 @@ class QuantizedLinear(nnx.Module):
         )
 
     def __call__(self, x: jax.Array) -> jax.Array:
+        if getattr(self, "_calibrating", False):
+            # Record per-channel activation maximums along batch/seq dimensions (all axes except last)
+            cur_max = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=tuple(range(x.ndim - 1)))
+            self._act_max = (
+                cur_max if self._act_max is None else jnp.maximum(self._act_max, cur_max)
+            )
+
         target_dtype = x.dtype
+        x_in = (
+            x / self.smooth_scale.value.astype(x.dtype)
+            if self.smooth_scale is not None
+            else x
+        )
         if self.act_quant:
-            y = _w8a8_linear_apply(x, self.qweight.value, self.scale.value)
+            y = _w8a8_linear_apply(x_in, self.qweight.value, self.scale.value)
         else:
-            y = _int8_linear_apply(x, self.qweight.value, self.scale.value)
+            y = _int8_linear_apply(x_in, self.qweight.value, self.scale.value)
         if self.bias is not None:
             y = y + self.bias.value.astype(target_dtype)
         return y
@@ -274,6 +293,7 @@ def quantize_model_int8(
     ),
     compute_dtype: jnp.dtype = jnp.bfloat16,
     act_quant: bool = False,
+    act_quant_skip_modules: Sequence[str] = (),
 ) -> list[str]:
     """Replace target linear projections in `model` with `QuantizedLinear` in-place.
 
@@ -281,7 +301,8 @@ def quantize_model_int8(
         model: `CausalLM` instance.
         target_modules: Layer names to quantize to INT8.
         compute_dtype: Target computation dtype for activations.
-        act_quant: If True, enables W8A8 dynamic per-token INT8 activation & gradient quantization.
+        act_quant: If True, enables W8A8 dynamic per-token INT8 activation quantization.
+        act_quant_skip_modules: Layer names to keep in W8A16 precision when `act_quant=True`.
 
     Returns:
         List of quantized module paths.
@@ -292,57 +313,60 @@ def quantize_model_int8(
         # 1. Attention projections
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
             if proj in target_modules and hasattr(layer.self_attn, proj):
+                proj_act_quant = act_quant and (proj not in act_quant_skip_modules)
                 mod = getattr(layer.self_attn, proj)
                 if isinstance(mod, LoRALinear):
                     # Replace base linear inside LoRALinear (QLoRA)
                     if not isinstance(mod.base_linear, QuantizedLinear):
                         mod.base_linear = QuantizedLinear(
-                            mod.base_linear, compute_dtype=compute_dtype, act_quant=act_quant
+                            mod.base_linear, compute_dtype=compute_dtype, act_quant=proj_act_quant
                         )
                         quantized.append(f"layers.{i}.self_attn.{proj}.base_linear")
                     else:
-                        mod.base_linear.act_quant = act_quant
+                        mod.base_linear.act_quant = proj_act_quant
                 elif isinstance(mod, nnx.Linear) and not isinstance(mod, QuantizedLinear):
                     setattr(
                         layer.self_attn,
                         proj,
-                        QuantizedLinear(mod, compute_dtype=compute_dtype, act_quant=act_quant),
+                        QuantizedLinear(mod, compute_dtype=compute_dtype, act_quant=proj_act_quant),
                     )
                     quantized.append(f"layers.{i}.self_attn.{proj}")
                 elif isinstance(mod, QuantizedLinear):
-                    mod.act_quant = act_quant
+                    mod.act_quant = proj_act_quant
 
         # 2. MLP projections
         for proj in ("gate_proj", "up_proj", "down_proj"):
             if proj in target_modules and hasattr(layer.mlp, proj):
+                proj_act_quant = act_quant and (proj not in act_quant_skip_modules)
                 mod = getattr(layer.mlp, proj)
                 if isinstance(mod, LoRALinear):
                     if not isinstance(mod.base_linear, QuantizedLinear):
                         mod.base_linear = QuantizedLinear(
-                            mod.base_linear, compute_dtype=compute_dtype, act_quant=act_quant
+                            mod.base_linear, compute_dtype=compute_dtype, act_quant=proj_act_quant
                         )
                         quantized.append(f"layers.{i}.mlp.{proj}.base_linear")
                     else:
-                        mod.base_linear.act_quant = act_quant
+                        mod.base_linear.act_quant = proj_act_quant
                 elif isinstance(mod, nnx.Linear) and not isinstance(mod, QuantizedLinear):
                     setattr(
                         layer.mlp,
                         proj,
-                        QuantizedLinear(mod, compute_dtype=compute_dtype, act_quant=act_quant),
+                        QuantizedLinear(mod, compute_dtype=compute_dtype, act_quant=proj_act_quant),
                     )
                     quantized.append(f"layers.{i}.mlp.{proj}")
                 elif isinstance(mod, QuantizedLinear):
-                    mod.act_quant = act_quant
+                    mod.act_quant = proj_act_quant
 
     # 3. Optional lm_head (if untied and explicitly targeted)
     if "lm_head" in target_modules and hasattr(model, "lm_head") and model.lm_head is not None:
+        proj_act_quant = act_quant and ("lm_head" not in act_quant_skip_modules)
         if isinstance(model.lm_head, nnx.Linear) and not isinstance(model.lm_head, QuantizedLinear):
             model.lm_head = QuantizedLinear(
-                model.lm_head, compute_dtype=compute_dtype, act_quant=act_quant
+                model.lm_head, compute_dtype=compute_dtype, act_quant=proj_act_quant
             )
             quantized.append("lm_head")
         elif isinstance(model.lm_head, QuantizedLinear):
-            model.lm_head.act_quant = act_quant
+            model.lm_head.act_quant = proj_act_quant
 
     return quantized
 
@@ -352,40 +376,133 @@ def quantize_lora_model_int8(
     quantize_all_linear: bool = True,
     compute_dtype: jnp.dtype = jnp.bfloat16,
     act_quant: bool = False,
+    act_quant_skip_modules: Sequence[str] = (),
 ) -> list[str]:
     """Convert base model linear projections in a LoRA model to INT8 for QLoRA (W8A16 or W8A8)."""
     if quantize_all_linear:
-        return quantize_model_int8(model, compute_dtype=compute_dtype, act_quant=act_quant)
+        return quantize_model_int8(
+            model,
+            compute_dtype=compute_dtype,
+            act_quant=act_quant,
+            act_quant_skip_modules=act_quant_skip_modules,
+        )
 
     quantized: list[str] = []
     for i, layer in enumerate(model.layers):
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
             mod = getattr(layer.self_attn, proj, None)
             if isinstance(mod, LoRALinear):
+                proj_act_quant = act_quant and (proj not in act_quant_skip_modules)
                 if not isinstance(mod.base_linear, QuantizedLinear):
                     mod.base_linear = QuantizedLinear(
-                        mod.base_linear, compute_dtype=compute_dtype, act_quant=act_quant
+                        mod.base_linear, compute_dtype=compute_dtype, act_quant=proj_act_quant
                     )
                     quantized.append(f"layers.{i}.self_attn.{proj}")
                 else:
-                    mod.base_linear.act_quant = act_quant
+                    mod.base_linear.act_quant = proj_act_quant
 
         for proj in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(layer.mlp, proj, None)
             if isinstance(mod, LoRALinear):
+                proj_act_quant = act_quant and (proj not in act_quant_skip_modules)
                 if not isinstance(mod.base_linear, QuantizedLinear):
                     mod.base_linear = QuantizedLinear(
-                        mod.base_linear, compute_dtype=compute_dtype, act_quant=act_quant
+                        mod.base_linear, compute_dtype=compute_dtype, act_quant=proj_act_quant
                     )
                     quantized.append(f"layers.{i}.mlp.{proj}")
                 else:
-                    mod.base_linear.act_quant = act_quant
+                    mod.base_linear.act_quant = proj_act_quant
 
     return quantized
 
 
+def calibrate_smoothquant(
+    model: CausalLM,
+    calibration_batches: Sequence[Any],
+    alpha: float = 0.5,
+) -> dict[str, float]:
+    """Calibrate SmoothQuant per-channel scales on activations to eliminate outlier channels.
+
+    Migrates activation dynamic range into frozen weights:
+        s_j = (max |X_j|)^alpha / (max |W_j|)^(1 - alpha)
+        X_smooth = X / s
+        W_smooth = diag(s) @ W
+
+    This preserves exact mathematical equality (X / s @ s * W == X @ W) while eliminating
+    activation outliers, enabling accurate INT8 x INT8 MXU matmuls without precision degradation.
+    """
+    # 1. Collect all QuantizedLinear modules with act_quant=True in the model
+    quant_modules: dict[str, QuantizedLinear] = {}
+    for i, layer in enumerate(model.layers):
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, proj, None)
+            base = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if isinstance(base, QuantizedLinear) and getattr(base, "act_quant", False):
+                quant_modules[f"layers.{i}.self_attn.{proj}"] = base
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, proj, None)
+            base = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if isinstance(base, QuantizedLinear) and getattr(base, "act_quant", False):
+                quant_modules[f"layers.{i}.mlp.{proj}"] = base
+
+    if not quant_modules:
+        return {}
+
+    # 2. Enable calibration recording on all modules
+    for mod in quant_modules.values():
+        mod._calibrating = True
+        mod._act_max = None
+
+    # 3. Run forward pass on calibration batches to collect activation statistics
+    try:
+        for batch in calibration_batches:
+            input_ids = getattr(batch, "input_ids", batch)
+            segment_ids = getattr(batch, "segment_ids", None)
+            model(input_ids, segment_ids=segment_ids)
+    finally:
+        for mod in quant_modules.values():
+            mod._calibrating = False
+
+    # 4. Compute SmoothQuant scales and apply to weights
+    stats: dict[str, float] = {}
+    for name, mod in quant_modules.items():
+        if mod._act_max is None:
+            continue
+        m_x = np.asarray(jax.device_get(mod._act_max), dtype=np.float32)
+        mod._act_max = None
+
+        # Reconstruct float weight matrix
+        w_f32 = np.asarray(
+            jax.device_get(mod.qweight.value), dtype=np.float32
+        ) * np.asarray(jax.device_get(mod.scale.value), dtype=np.float32)
+
+        m_w = np.max(np.abs(w_f32), axis=1)  # shape (in_features,)
+        m_x = np.maximum(m_x, 1e-5)
+        m_w = np.maximum(m_w, 1e-5)
+
+        s = (m_x ** alpha) / (m_w ** (1.0 - alpha))
+        geo_mean = float(np.exp(np.mean(np.log(s))))
+        s = s / max(geo_mean, 1e-8)
+        s = np.clip(s, 0.05, 20.0).astype(np.float32)
+
+        # Smooth weights: W_smooth = diag(s) @ W
+        w_smooth = w_f32 * s[:, None]
+        qw, sc = quantize_weight_int8(jnp.asarray(w_smooth), axis=0)
+
+        mod.smooth_scale = nnx.Param(jnp.asarray(s, dtype=mod.compute_dtype))
+        mod.qweight.value = qw
+        mod.scale.value = sc
+
+        ratio_before = float(np.max(m_x) / np.median(m_x))
+        ratio_after = float(np.max(m_x / s) / np.median(m_x / s))
+        stats[name] = ratio_before / max(ratio_after, 1e-6)
+
+    return stats
+
+
 __all__ = [
     "QuantizedLinear",
+    "calibrate_smoothquant",
     "dequantize_weight_int8",
     "quantize_activation_int8",
     "quantize_lora_model_int8",

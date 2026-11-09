@@ -43,7 +43,7 @@ from tensora.lora.export import export_peft_adapter
 from tensora.lora.inject import LoRAConfig, count_lora_parameters, inject_lora
 from tensora.model.loader import load_hf_weights
 from tensora.quant.int4 import quantize_lora_model_int4
-from tensora.quant.int8 import quantize_lora_model_int8
+from tensora.quant.int8 import calibrate_smoothquant, quantize_lora_model_int8
 from tensora.quant.metrics import format_memory_report, measure_model_memory
 from tensora.train.trainer import Trainer, TrainingConfig
 
@@ -64,6 +64,7 @@ def evaluate_zero_shot_sql(
 ) -> float:
     """Evaluate SQL query generation on a held-out test split using static-shape JIT decoding."""
     correct_syntax = 0
+    exact_matches = 0
     total = len(test_pairs)
 
     # Collect EOS token IDs dynamically from tokenizer and model config
@@ -100,16 +101,41 @@ def evaluate_zero_shot_sql(
             buf[0, cur_len] = next_token
             cur_len += 1
 
-        generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
-        is_sql = "SELECT" in generated_text.upper() and "FROM" in generated_text.upper()
+            # Early stop when statement terminator or delimiter is emitted
+            tok_str = tokenizer.decode([next_token])
+            if ";" in tok_str or "\n\n" in tok_str:
+                break
+
+        raw_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+        first_stmt = raw_text.split(";")[0].strip()
+        stmt_upper = first_stmt.upper()
+
+        # Strict SQL syntax validity:
+        # 1. Must strictly start with SELECT or WITH (rejecting hallucinated prefixes like "nämlich")
+        # 2. Must contain FROM clause
+        # 3. Must have balanced quotes (no syntax corruption)
+        starts_sql = stmt_upper.startswith("SELECT") or stmt_upper.startswith("WITH")
+        has_from = " FROM " in stmt_upper or "\nFROM " in stmt_upper
+        balanced_quotes = (first_stmt.count("'") % 2 == 0) and (first_stmt.count('"') % 2 == 0)
+        is_sql = starts_sql and has_from and balanced_quotes
+
+        # Exact match comparison against target SQL
+        norm_gen = " ".join(stmt_upper.split())
+        norm_tgt = " ".join(target_sql.strip().rstrip(";").strip().upper().split())
+        is_exact = (norm_gen == norm_tgt)
+
         if is_sql:
             correct_syntax += 1
+        if is_exact:
+            exact_matches += 1
 
-        print(f"  [Eval {i+1}/{total}] Valid SQL: {is_sql} | Output: {generated_text[:50]}...")
+        match_tag = " [EXACT MATCH]" if is_exact else ""
+        print(f"  [Eval {i+1}/{total}] Valid SQL: {is_sql}{match_tag} | Output: {first_stmt[:60]}...")
 
-    accuracy = (correct_syntax / float(total)) * 100.0
-    print(f"SQL Syntax Success Rate: {accuracy:.1f}% ({correct_syntax}/{total})")
-    return accuracy
+    syntax_acc = (correct_syntax / float(total)) * 100.0
+    exact_acc = (exact_matches / float(total)) * 100.0
+    print(f"SQL Syntax Success Rate: {syntax_acc:.1f}% ({correct_syntax}/{total}) | Exact Match: {exact_acc:.1f}% ({exact_matches}/{total})")
+    return syntax_acc
 
 
 def run_scaling_experiment(
@@ -118,13 +144,15 @@ def run_scaling_experiment(
     num_steps: int = 50,
     dataset_samples: int = 300,
     seq_len: int = 512,
-    learning_rate: float = 3e-4,
+    learning_rate: float | None = None,
     lora_r: int = 16,
     lora_alpha: float = 32.0,
     init_mode: str = "standard",
     use_dora: bool = False,
     lora_plus_ratio: float = 1.0,
     act_quant: bool = False,
+    act_quant_skip_modules: Sequence[str] = (),
+    no_smoothquant: bool = False,
     quant_type: str = "nf4",
     eval_samples: int = 5,
     skip_eval: bool = False,
@@ -137,9 +165,19 @@ def run_scaling_experiment(
     devices = init_devices(kill_stale=kill_stale, reexec_on_kill=reexec_on_kill)
     from transformers import AutoTokenizer
 
+    if learning_rate is None:
+        actual_lr = 5e-5 if init_mode == "pissa" else 3e-4
+    else:
+        actual_lr = learning_rate
+
     mode_tags = [precision.upper()]
     if act_quant and precision.lower() == "int8":
-        mode_tags.append("W8A8-MXU")
+        w8a8_tag = "W8A8-MXU"
+        if not no_smoothquant:
+            w8a8_tag += "+SmoothQuant"
+        if act_quant_skip_modules:
+            w8a8_tag += f"(skip:{','.join(act_quant_skip_modules)})"
+        mode_tags.append(w8a8_tag)
     elif precision.lower() == "int4":
         mode_tags.append(f"{quant_type.upper()}-MXU" if quant_type == "int4" else "NF4")
     if init_mode == "pissa":
@@ -148,6 +186,7 @@ def run_scaling_experiment(
         mode_tags.append("DoRA")
     if lora_plus_ratio > 1.0:
         mode_tags.append(f"LoRA+({lora_plus_ratio:g}x)")
+    mode_tags.append(f"LR:{actual_lr:.1e}")
 
     print("=" * 70)
     print("Tensora: Large Model Scaling & Fine-Tuning Benchmark")
@@ -207,23 +246,44 @@ def run_scaling_experiment(
     else:
         print("Gradient Checkpointing: DISABLED (full activation retention)")
 
-    # 3. Apply Quantization if requested
+    # 3. Prepare Dataset (before quantization so calibration batches are ready for SmoothQuant)
+    print(f"\n3. Loading Text-to-SQL dataset ({dataset_samples} samples)...")
+    all_pairs = load_sql_dataset(max_samples=dataset_samples + 20)
+    train_pairs = all_pairs[:dataset_samples]
+    eval_pairs = all_pairs[dataset_samples:]
+
+    tokenized_train = tokenize_pairs(train_pairs, tokenizer)
+    packed_batches = create_packed_batches(tokenized_train, max_seq_len=seq_len, batch_size=1)
+    print(f"Constructed {len(packed_batches)} packed batches of length {seq_len}.")
+
+    # 4. Apply Quantization if requested
     if precision.lower() == "int8":
         w_mode = "W8A8 Dynamic INT8xINT8 MXU" if act_quant else "W8A16 INT8"
-        print(f"\n3. {w_mode} Quantized Base Projections (50% memory cut)...")
+        skip_msg = f" (skipping {act_quant_skip_modules})" if act_quant_skip_modules else ""
+        print(f"\n4. {w_mode} Quantized Base Projections (50% memory cut){skip_msg}...")
         quantized = quantize_lora_model_int8(
             model,
             quantize_all_linear=True,
             compute_dtype=jnp.bfloat16,
             act_quant=act_quant,
+            act_quant_skip_modules=act_quant_skip_modules,
         )
         num_linear_mods = len(quantized) if quantized else (len(model.layers) * 7)
         print(f"All {num_linear_mods} base linear projection modules active in {w_mode} precision!")
+
+        if act_quant and not no_smoothquant:
+            print("\n  [SmoothQuant] Calibrating channel smoothing scales on dataset to eliminate activation outliers...")
+            cal_batches = packed_batches[: min(4, len(packed_batches))]
+            cal_stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
+            if cal_stats:
+                avg_sup = float(np.mean(list(cal_stats.values())))
+                print(f"  [SmoothQuant] Calibrated {len(cal_stats)} modules (mean outlier suppression: {avg_sup:.1f}x)!")
+
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     elif precision.lower() == "int4":
         q4_label = "MXU-Native Blocked INT4" if quant_type.lower() == "int4" else "INT4 NF4"
-        print(f"\n3. Quantizing base linear projections to {q4_label} (75% memory cut)...")
+        print(f"\n4. Quantizing base linear projections to {q4_label} (75% memory cut)...")
         quantized = quantize_lora_model_int4(
             model,
             group_size=64,
@@ -235,17 +295,7 @@ def run_scaling_experiment(
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
     else:
-        print("\n3. Running in pure unquantized BF16 LoRA mode.")
-
-    # 4. Prepare Dataset
-    print(f"\n4. Loading Text-to-SQL dataset ({dataset_samples} samples)...")
-    all_pairs = load_sql_dataset(max_samples=dataset_samples + 20)
-    train_pairs = all_pairs[:dataset_samples]
-    eval_pairs = all_pairs[dataset_samples:]
-
-    tokenized_train = tokenize_pairs(train_pairs, tokenizer)
-    packed_batches = create_packed_batches(tokenized_train, max_seq_len=seq_len, batch_size=1)
-    print(f"Constructed {len(packed_batches)} packed batches of length {seq_len}.")
+        print("\n4. Running in pure unquantized BF16 LoRA mode.")
 
     # 5. Pre-Fine-Tuning Evaluation
     pre_acc = 0.0
@@ -256,9 +306,9 @@ def run_scaling_experiment(
         print("\n5. Skipping Pre-Fine-Tuning Zero-Shot Baseline (--skip_eval).")
 
     # 6. Fine-Tuning Loop
-    print(f"\n6. Starting Live Training on Cloud TPU ({num_steps} steps)...")
+    print(f"\n6. Starting Live Training on Cloud TPU ({num_steps} steps, LR: {actual_lr:.2e})...")
     train_cfg = TrainingConfig(
-        learning_rate=learning_rate,
+        learning_rate=actual_lr,
         warmup_steps=max(2, int(num_steps * 0.1)),
         total_steps=num_steps,
         weight_decay=0.01,
@@ -327,7 +377,12 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=30, help="Training steps.")
     parser.add_argument("--samples", type=int, default=200, help="Number of instruction dataset samples.")
     parser.add_argument("--seq_len", type=int, default=512, help="Sequence length for packing.")
-    parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate.")
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Learning rate (defaults to 3e-4 for standard LoRA, 5e-5 for PiSSA).",
+    )
     parser.add_argument(
         "--init_mode",
         choices=["standard", "pissa"],
@@ -351,6 +406,18 @@ if __name__ == "__main__":
         action="store_true",
         default=False,
         help="Enable W8A8 dynamic per-token INT8 x INT8 MXU training in int8 precision mode.",
+    )
+    parser.add_argument(
+        "--w8a8_skip_modules",
+        nargs="*",
+        default=[],
+        help="Module projection names to keep in W8A16 precision when --w8a8 is enabled (e.g. down_proj).",
+    )
+    parser.add_argument(
+        "--no_smoothquant",
+        action="store_true",
+        default=False,
+        help="Disable SmoothQuant outlier calibration when --w8a8 is enabled.",
     )
     parser.add_argument(
         "--quant_type",
@@ -404,6 +471,8 @@ if __name__ == "__main__":
         use_dora=args.use_dora,
         lora_plus_ratio=args.lora_plus_ratio,
         act_quant=args.w8a8,
+        act_quant_skip_modules=args.w8a8_skip_modules,
+        no_smoothquant=args.no_smoothquant,
         quant_type=args.quant_type,
         eval_samples=args.eval_samples,
         skip_eval=args.skip_eval,

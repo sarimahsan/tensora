@@ -22,6 +22,8 @@ _TPU_DEVICE_PATHS: tuple[str, ...] = (
     "/dev/vfio/1",
     "/dev/vfio/2",
     "/dev/vfio/3",
+    "/dev/vfio/vfio",
+    "/tmp/libtpu_lockfile",
 )
 
 _REEXEC_ENV_VAR = "_TENSORA_TPU_REEXEC"

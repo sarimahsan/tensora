@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import sys
+
+# Ensure the repository root is first on sys.path
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 # 1. Block Colab's `torch_tpu` autoloader BEFORE any test or fixture imports `torch` or `jax`
 os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 
 from tensora.runtime import (
-    _is_notebook_kernel,
-    _tpu_holders,
+    TPUBusyError,
     apply_jax_compat_shims,
     disable_torch_tpu,
+    init_devices,
 )
 
 disable_torch_tpu()
@@ -19,15 +26,17 @@ apply_jax_compat_shims()
 
 
 def pytest_configure(config: object) -> None:
-    """Release stale non-kernel TPU locks before running tests, or fall back to CPU if parent notebook holds TPU."""
-    holders = _tpu_holders(include_parent=False)
-    for pid in sorted(holders):
-        if not _is_notebook_kernel(pid):
-            try:
-                import signal
-                import time
+    """Release stale non-kernel TPU locks (and re-exec if needed), or fall back to CPU if notebook kernel holds TPU."""
+    try:
+        init_devices(kill_stale=True, reexec_on_kill=True, allow_kill_kernel=False)
+    except TPUBusyError as exc:
+        import warnings
+        import jax
 
-                os.kill(pid, signal.SIGKILL)
-                time.sleep(0.5)
-            except OSError:
-                pass
+        warnings.warn(
+            f"[tensora] TPU is held by active notebook kernel ({exc}); falling back to JAX CPU backend for pytest.",
+            RuntimeWarning,
+            stacklevel=1,
+        )
+        jax.config.update("jax_platforms", "cpu")
+
