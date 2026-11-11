@@ -419,19 +419,16 @@ def verify_peft_roundtrip(
             cfg_sub = replace(cfg, num_hidden_layers=verify_layers)
             pt_base_model = build_hf_reference_model(cfg_sub, torch_dtype=torch.float32)
 
+            def _to_torch_f32(arr: Any) -> torch.Tensor:
+                return torch.from_numpy(np.array(np.asarray(arr), copy=True, dtype=np.float32))
+
             pt_sd = pt_base_model.state_dict()
-            pt_sd["model.embed_tokens.weight"] = torch.from_numpy(
-                np.asarray(model.embed_tokens.embedding.value.astype(jnp.float32))
-            )
+            pt_sd["model.embed_tokens.weight"] = _to_torch_f32(model.embed_tokens.embedding.value)
             for i in range(verify_layers):
                 layer = model.layers[i]
                 p = f"model.layers.{i}"
-                pt_sd[f"{p}.input_layernorm.weight"] = torch.from_numpy(
-                    np.asarray(layer.input_layernorm.weight.value.astype(jnp.float32))
-                )
-                pt_sd[f"{p}.post_attention_layernorm.weight"] = torch.from_numpy(
-                    np.asarray(layer.post_attention_layernorm.weight.value.astype(jnp.float32))
-                )
+                pt_sd[f"{p}.input_layernorm.weight"] = _to_torch_f32(layer.input_layernorm.weight.value)
+                pt_sd[f"{p}.post_attention_layernorm.weight"] = _to_torch_f32(layer.post_attention_layernorm.weight.value)
                 for proj_name, has_bias in (
                     ("q_proj", cfg.qkv_bias),
                     ("k_proj", cfg.qkv_bias),
@@ -452,14 +449,10 @@ def verify_peft_roundtrip(
                             mod.pissa_b_init.value.astype(jnp.float32),
                             precision=jax.lax.Precision.HIGHEST,
                         )
-                    pt_sd[f"{p}.self_attn.{proj_name}.weight"] = torch.from_numpy(
-                        np.ascontiguousarray(np.asarray(jnp.swapaxes(w_b, 0, 1)))
-                    )
+                    pt_sd[f"{p}.self_attn.{proj_name}.weight"] = _to_torch_f32(jnp.swapaxes(w_b, 0, 1))
                     bias_p = getattr(base_lin, "bias", None)
                     if has_bias and bias_p is not None and bias_p.value is not None:
-                        pt_sd[f"{p}.self_attn.{proj_name}.bias"] = torch.from_numpy(
-                            np.asarray(bias_p.value.astype(jnp.float32))
-                        )
+                        pt_sd[f"{p}.self_attn.{proj_name}.bias"] = _to_torch_f32(bias_p.value)
                 for mlp_name in ("gate_proj", "up_proj", "down_proj"):
                     mod = getattr(layer.mlp, mlp_name)
                     base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
@@ -475,22 +468,14 @@ def verify_peft_roundtrip(
                             mod.pissa_b_init.value.astype(jnp.float32),
                             precision=jax.lax.Precision.HIGHEST,
                         )
-                    pt_sd[f"{p}.mlp.{mlp_name}.weight"] = torch.from_numpy(
-                        np.ascontiguousarray(np.asarray(jnp.swapaxes(w_b, 0, 1)))
-                    )
+                    pt_sd[f"{p}.mlp.{mlp_name}.weight"] = _to_torch_f32(jnp.swapaxes(w_b, 0, 1))
                     bias_p = getattr(base_lin, "bias", None)
                     if cfg.mlp_bias and bias_p is not None and bias_p.value is not None:
-                        pt_sd[f"{p}.mlp.{mlp_name}.bias"] = torch.from_numpy(
-                            np.asarray(bias_p.value.astype(jnp.float32))
-                        )
-            pt_sd["model.norm.weight"] = torch.from_numpy(
-                np.asarray(model.norm.weight.value.astype(jnp.float32))
-            )
+                        pt_sd[f"{p}.mlp.{mlp_name}.bias"] = _to_torch_f32(bias_p.value)
+            pt_sd["model.norm.weight"] = _to_torch_f32(model.norm.weight.value)
             if not cfg.tie_word_embeddings and model.lm_head is not None:
                 w_lm = _extract_base_weight_f32(model.lm_head)
-                pt_sd["lm_head.weight"] = torch.from_numpy(
-                    np.ascontiguousarray(np.asarray(jnp.swapaxes(w_lm, 0, 1)))
-                )
+                pt_sd["lm_head.weight"] = _to_torch_f32(jnp.swapaxes(w_lm, 0, 1))
             pt_base_model.load_state_dict(pt_sd, strict=False)
 
         try:
