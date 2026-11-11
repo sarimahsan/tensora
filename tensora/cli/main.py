@@ -271,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 5. tensora export
     p_exp = sub.add_parser("export", help="Verify an exported PEFT adapter (`--verify`) or merge into BF16 (`--merge`).")
     p_exp.add_argument("--model", required=True, help="Base model HF ID, directory, or preset ('tiny-qwen2').")
-    p_exp.add_argument("--adapter", required=True, help="Path to exported PEFT adapter directory.")
+    p_exp.add_argument("--adapter", "--adapter-dir", dest="adapter", required=True, help="Path to exported PEFT adapter directory.")
     p_exp.add_argument("--output-dir", dest="output_dir", default=None, help="Output directory for `--merge`.")
     p_exp.add_argument("--precision", choices=["bf16", "int8", "int4"], default="bf16")
     p_exp.add_argument("--dtype", choices=["bfloat16", "float32"], default="bfloat16", help="Merged checkpoint dtype.")
