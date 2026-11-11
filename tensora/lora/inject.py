@@ -13,14 +13,29 @@ from tensora.lora.layer import LoRALinear, LoRAParam
 from tensora.model.decoder import CausalLM
 
 
+ALL_LINEAR_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
 @dataclass
 class LoRAConfig:
-    """Hyperparameters for LoRA parameter-efficient fine-tuning."""
+    """Hyperparameters for LoRA parameter-efficient fine-tuning.
+
+    Defaults `target_modules` to all 7 attention and MLP linear projections
+    (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
+    """
 
     r: int = 16
     lora_alpha: float = 32.0
     target_modules: list[str] = field(
-        default_factory=lambda: ["q_proj", "v_proj"]
+        default_factory=lambda: list(ALL_LINEAR_MODULES)
     )
     lora_dropout: float = 0.0
     adapter_dtype: str = "float32"
@@ -106,7 +121,54 @@ def inject_lora(
                     setattr(layer.mlp, mlp_name, lora_layer)
                     injected_modules.append(f"layers.{i}.mlp.{mlp_name}")
 
+    # Attach config on the model so export_peft_adapter never requires manual rank/alpha re-entry
+    model._lora_config = config  # type: ignore[attr-defined]
     return injected_modules
+
+
+def infer_lora_config(model: CausalLM) -> LoRAConfig:
+    """Resolve `LoRAConfig` attached to `model` or auto-capture it from active `LoRALinear` layers."""
+    attached = getattr(model, "_lora_config", None)
+    if isinstance(attached, LoRAConfig):
+        return attached
+
+    targets: list[str] = []
+    r = 16
+    alpha = 32.0
+    dropout = 0.0
+    init_mode = "standard"
+    use_dora = False
+
+    for layer in model.layers:
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, proj_name, None)
+            if isinstance(mod, LoRALinear):
+                if proj_name not in targets:
+                    targets.append(proj_name)
+                r = mod.r
+                alpha = mod.lora_alpha
+                dropout = mod.lora_dropout_rate
+                init_mode = mod.init_mode
+                use_dora = mod.use_dora
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, mlp_name, None)
+            if isinstance(mod, LoRALinear):
+                if mlp_name not in targets:
+                    targets.append(mlp_name)
+                r = mod.r
+                alpha = mod.lora_alpha
+                dropout = mod.lora_dropout_rate
+                init_mode = mod.init_mode
+                use_dora = mod.use_dora
+
+    return LoRAConfig(
+        r=r,
+        lora_alpha=alpha,
+        target_modules=targets or list(ALL_LINEAR_MODULES),
+        lora_dropout=dropout,
+        init_mode=init_mode,
+        use_dora=use_dora,
+    )
 
 
 def count_lora_parameters(model: CausalLM) -> dict[str, int | float]:

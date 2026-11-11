@@ -142,22 +142,81 @@ def load_hf_state_dict(
             raise ValueError(f"Unrecognized keys in Hugging Face state_dict: {sorted(unused)}")
 
 
-def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
-    """Export a JAX `CausalLM` into a Hugging Face-compatible numpy tensor dict."""
+def _extract_effective_linear_f32(mod: Any) -> tuple[jax.Array, jax.Array | None]:
+    """Extract effective `(in_features, out_features)` weight (folding LoRA and dequantizing INT8/INT4) and bias."""
+    from tensora.lora.layer import LoRALinear, _extract_base_weight_f32
+
+    if isinstance(mod, LoRALinear):
+        w_base = _extract_base_weight_f32(mod.base_linear)
+        delta_w = (
+            jnp.matmul(
+                mod.lora_a.value.astype(jnp.float32),
+                mod.lora_b.value.astype(jnp.float32),
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            * mod.scaling
+        )
+        w_eff = w_base + delta_w
+        if mod.use_dora and mod.dora_magnitude is not None:
+            col_norm = jnp.linalg.norm(w_eff, axis=0, keepdims=True)
+            w_eff = w_eff * (
+                mod.dora_magnitude.value.astype(jnp.float32) / jnp.maximum(col_norm, 1e-8)
+            )
+        bias_param = getattr(mod.base_linear, "bias", None)
+        bias_val = (
+            bias_param.value.astype(jnp.float32)
+            if (bias_param is not None and bias_param.value is not None)
+            else None
+        )
+        return w_eff, bias_val
+
+    w_eff = _extract_base_weight_f32(mod)
+    bias_param = getattr(mod, "bias", None)
+    bias_val = (
+        bias_param.value.astype(jnp.float32)
+        if (bias_param is not None and bias_param.value is not None)
+        else None
+    )
+    return w_eff, bias_val
+
+
+def _cast_export_array(arr: jax.Array, export_dtype: str) -> np.ndarray:
+    """Convert a JAX array to a contiguous NumPy array in `float32` or `bfloat16`."""
+    if export_dtype.lower() in ("bfloat16", "bf16"):
+        try:
+            import ml_dtypes
+
+            return np.ascontiguousarray(
+                np.asarray(arr.astype(jnp.float32), dtype=ml_dtypes.bfloat16)
+            )
+        except ImportError:
+            pass
+    return np.ascontiguousarray(np.asarray(arr.astype(jnp.float32), dtype=np.float32))
+
+
+def export_hf_state_dict(
+    model: CausalLM,
+    *,
+    export_dtype: str = "float32",
+) -> dict[str, np.ndarray]:
+    """Export a JAX `CausalLM` into a Hugging Face-compatible numpy tensor dict.
+
+    Automatically dequantizes any INT8/INT4 base layers and folds active LoRA/PiSSA/DoRA deltas.
+    """
     cfg = model.config
     state_dict: dict[str, np.ndarray] = {}
 
-    state_dict["model.embed_tokens.weight"] = np.ascontiguousarray(
-        np.asarray(model.embed_tokens.embedding.value.astype(jnp.float32))
+    state_dict["model.embed_tokens.weight"] = _cast_export_array(
+        model.embed_tokens.embedding.value, export_dtype
     )
 
     for i, layer in enumerate(model.layers):
         prefix = f"model.layers.{i}"
-        state_dict[f"{prefix}.input_layernorm.weight"] = np.ascontiguousarray(
-            np.asarray(layer.input_layernorm.weight.value.astype(jnp.float32))
+        state_dict[f"{prefix}.input_layernorm.weight"] = _cast_export_array(
+            layer.input_layernorm.weight.value, export_dtype
         )
-        state_dict[f"{prefix}.post_attention_layernorm.weight"] = np.ascontiguousarray(
-            np.asarray(layer.post_attention_layernorm.weight.value.astype(jnp.float32))
+        state_dict[f"{prefix}.post_attention_layernorm.weight"] = _cast_export_array(
+            layer.post_attention_layernorm.weight.value, export_dtype
         )
 
         for proj_name, has_bias in (
@@ -167,30 +226,33 @@ def export_hf_state_dict(model: CausalLM) -> dict[str, np.ndarray]:
             ("o_proj", cfg.o_bias),
         ):
             proj_mod = getattr(layer.self_attn, proj_name)
-            state_dict[f"{prefix}.self_attn.{proj_name}.weight"] = np.ascontiguousarray(
-                np.asarray(jnp.swapaxes(proj_mod.kernel.value, 0, 1).astype(jnp.float32))
+            w_eff, b_eff = _extract_effective_linear_f32(proj_mod)
+            state_dict[f"{prefix}.self_attn.{proj_name}.weight"] = _cast_export_array(
+                jnp.swapaxes(w_eff, 0, 1), export_dtype
             )
-            if has_bias and proj_mod.bias is not None:
-                state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = np.ascontiguousarray(
-                    np.asarray(proj_mod.bias.value.astype(jnp.float32))
+            if has_bias and b_eff is not None:
+                state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = _cast_export_array(
+                    b_eff, export_dtype
                 )
 
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mlp_mod = getattr(layer.mlp, mlp_name)
-            state_dict[f"{prefix}.mlp.{mlp_name}.weight"] = np.ascontiguousarray(
-                np.asarray(jnp.swapaxes(mlp_mod.kernel.value, 0, 1).astype(jnp.float32))
+            w_eff, b_eff = _extract_effective_linear_f32(mlp_mod)
+            state_dict[f"{prefix}.mlp.{mlp_name}.weight"] = _cast_export_array(
+                jnp.swapaxes(w_eff, 0, 1), export_dtype
             )
-            if cfg.mlp_bias and mlp_mod.bias is not None:
-                state_dict[f"{prefix}.mlp.{mlp_name}.bias"] = np.ascontiguousarray(
-                    np.asarray(mlp_mod.bias.value.astype(jnp.float32))
+            if cfg.mlp_bias and b_eff is not None:
+                state_dict[f"{prefix}.mlp.{mlp_name}.bias"] = _cast_export_array(
+                    b_eff, export_dtype
                 )
 
-    state_dict["model.norm.weight"] = np.ascontiguousarray(
-        np.asarray(model.norm.weight.value.astype(jnp.float32))
+    state_dict["model.norm.weight"] = _cast_export_array(
+        model.norm.weight.value, export_dtype
     )
     if not cfg.tie_word_embeddings and model.lm_head is not None:
-        state_dict["lm_head.weight"] = np.ascontiguousarray(
-            np.asarray(jnp.swapaxes(model.lm_head.kernel.value, 0, 1).astype(jnp.float32))
+        w_lm, _ = _extract_effective_linear_f32(model.lm_head)
+        state_dict["lm_head.weight"] = _cast_export_array(
+            jnp.swapaxes(w_lm, 0, 1), export_dtype
         )
 
     return state_dict
@@ -219,10 +281,14 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, Any]:
 
     tensors: dict[str, Any] = {}
     for file_path in files:
-        with safe_open(str(file_path), framework="numpy") as f:
-            for key in f.keys():
-                # Keep as numpy array in host CPU RAM; converted to JAX on-demand in load_hf_state_dict
-                tensors[key] = f.get_tensor(key)
+        try:
+            with safe_open(str(file_path), framework="numpy") as f:
+                for key in f.keys():
+                    tensors[key] = f.get_tensor(key)
+        except TypeError:
+            with safe_open(str(file_path), framework="flax") as f:
+                for key in f.keys():
+                    tensors[key] = f.get_tensor(key)
     return tensors
 
 
@@ -266,14 +332,30 @@ def load_hf_weights(
     return model
 
 
-def save_hf_safetensors(model: CausalLM, file_path: str | Path) -> Path:
+def save_hf_safetensors(
+    model: CausalLM,
+    file_path: str | Path,
+    *,
+    export_dtype: str = "float32",
+) -> Path:
     """Save a `CausalLM` model's parameters into a `.safetensors` file in HF format."""
     from safetensors.numpy import save_file
 
     out_path = Path(file_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    state_dict = export_hf_state_dict(model)
-    save_file(state_dict, str(out_path))
+    state_dict = export_hf_state_dict(model, export_dtype=export_dtype)
+    try:
+        save_file(state_dict, str(out_path))
+    except TypeError:
+        from safetensors.flax import save_file as flax_save_file
+
+        target_jnp = (
+            jnp.bfloat16
+            if export_dtype.lower() in ("bfloat16", "bf16")
+            else jnp.float32
+        )
+        jax_dict = {k: jnp.asarray(v, dtype=target_jnp) for k, v in state_dict.items()}
+        flax_save_file(jax_dict, str(out_path))
     return out_path
 
 

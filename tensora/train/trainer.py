@@ -156,19 +156,27 @@ def compute_loss(
     return compute_masked_cross_entropy(logits, batch.labels, batch.loss_mask)
 
 
+DEFAULT_DECODE_BUCKETS: tuple[int, ...] = (128, 256, 512)
+
+
 class Trainer:
-    """tensora LoRA Trainer with compile accounting and step timing."""
+    """tensora LoRA Trainer with enforced compile-once contract across train, eval, and bucketed decode."""
 
     def __init__(
         self,
         model: CausalLM,
         config: TrainingConfig | None = None,
+        *,
+        decode_buckets: Sequence[int] = DEFAULT_DECODE_BUCKETS,
     ) -> None:
         self.model = model
         self.config = config or TrainingConfig()
         self.optimizer, self.schedule = create_optimizer(model, self.config)
         self.step_count = 0
         self.compile_count = 0
+        self.eval_compile_count = 0
+        self.decode_buckets: tuple[int, ...] = tuple(sorted(set(int(b) for b in decode_buckets)))
+        self.decode_bucket_compiles: dict[int, int] = {b: 0 for b in self.decode_buckets}
         self.total_compile_time = 0.0
         self.step_times: list[float] = []
 
@@ -194,9 +202,36 @@ class Trainer:
 
         @nnx.jit
         def _eval_step(model: CausalLM, batch: PackedBatch) -> jax.Array:
+            self.eval_compile_count += 1
             return compute_loss(model, batch, use_chunked_loss=False)
 
         self._jitted_eval = _eval_step
+
+        @nnx.jit
+        def _decode_step(
+            model: CausalLM,
+            padded_ids: jax.Array,
+            last_pos: jax.Array,
+        ) -> jax.Array:
+            bucket_len = int(padded_ids.shape[1])
+            self.decode_bucket_compiles[bucket_len] = (
+                self.decode_bucket_compiles.get(bucket_len, 0) + 1
+            )
+            logits, _ = model(padded_ids)
+            return jnp.argmax(logits[0, last_pos, :])
+
+        self._jitted_decode = _decode_step
+
+    def select_decode_bucket(self, required_len: int) -> int:
+        """Select the smallest static decode bucket >= `required_len` (or the largest configured bucket)."""
+        for b in self.decode_buckets:
+            if b >= required_len:
+                return b
+        return self.decode_buckets[-1]
+
+    def decode_next_token(self, padded_ids: jax.Array, last_pos: jax.Array) -> jax.Array:
+        """Predict next token on a bucket-padded input buffer, tracking per-bucket XLA compilations."""
+        return self._jitted_decode(self.model, padded_ids, last_pos)
 
     def evaluate(self, eval_batches: Sequence[PackedBatch]) -> dict[str, float]:
         """Compute average validation loss and perplexity across held-out packed batches."""
@@ -228,6 +263,69 @@ class Trainer:
         self.step_count += 1
         return loss
 
+    def verify_compile_contract(self, *, strict: bool = True) -> dict[str, Any]:
+        """Check and optionally assert the compile-once contract across train, eval, and decode buckets.
+
+        Contract:
+          - Train phase: <= 1 XLA compile
+          - Eval phase (loss/perplexity): <= 1 XLA compile
+          - Decode phase: <= 1 XLA compile per configured static length bucket
+        """
+        train_ok = self.compile_count <= 1
+        eval_ok = self.eval_compile_count <= 1
+        unexpected_buckets = [
+            b for b in self.decode_bucket_compiles if b not in self.decode_buckets
+        ]
+        decode_ok = (not unexpected_buckets) and all(
+            c <= 1 for c in self.decode_bucket_compiles.values()
+        )
+        passed = train_ok and eval_ok and decode_ok
+
+        report = {
+            "passed": passed,
+            "train_compiles": self.compile_count,
+            "eval_compiles": self.eval_compile_count,
+            "decode_buckets": list(self.decode_buckets),
+            "decode_bucket_compiles": dict(self.decode_bucket_compiles),
+            "first_step_compile_time_s": self.total_compile_time,
+        }
+        if strict and not passed:
+            raise AssertionError(
+                f"Compile-once contract violated: {report}"
+            )
+        return report
+
+    def format_compile_report(
+        self,
+        cache_status: dict[str, Any] | None = None,
+    ) -> str:
+        """Format an inspectable Compile Contract Report covering train, eval, decode buckets, and cache."""
+        contract = self.verify_compile_contract(strict=False)
+        status = "PASS" if contract["passed"] else "VIOLATION"
+        bucket_parts = [
+            f"bucket {b}: {contract['decode_bucket_compiles'].get(b, 0)}/1"
+            for b in contract["decode_buckets"]
+        ]
+        extra_buckets = [
+            f"unbucketed {b}: {c} (!)"
+            for b, c in contract["decode_bucket_compiles"].items()
+            if b not in contract["decode_buckets"]
+        ]
+        all_bucket_str = " | ".join(bucket_parts + extra_buckets)
+
+        lines = [
+            "=== Tensora Compile-Once Contract Report [" + status + "] ===",
+            f"  Train Step Compiles   : {contract['train_compiles']} / 1  (1st step latency: {contract['first_step_compile_time_s']:.2f}s)",
+            f"  Eval Loss/PPL Compiles: {contract['eval_compiles']} / 1",
+            f"  Decode Buckets {list(contract['decode_buckets'])} : {all_bucket_str}",
+        ]
+        if cache_status is not None:
+            lines.append(
+                f"  Compilation Cache     : {cache_status.get('status', 'N/A')} "
+                f"({cache_status.get('cache_dir', 'N/A')}, persistent={cache_status.get('persistent_across_vms', False)})"
+            )
+        return "\n".join(lines)
+
     def get_metrics(self) -> dict[str, Any]:
         """Return compilation count, average steady-state step time, and learning rate."""
         steady_state = self.step_times[1:] if len(self.step_times) > 1 else self.step_times
@@ -236,6 +334,8 @@ class Trainer:
         return {
             "step": self.step_count,
             "compile_count": self.compile_count,
+            "eval_compile_count": self.eval_compile_count,
+            "decode_bucket_compiles": dict(self.decode_bucket_compiles),
             "first_step_time_s": self.step_times[0] if self.step_times else 0.0,
             "avg_steady_step_time_s": avg_step_time,
             "current_learning_rate": cur_lr,

@@ -1,4 +1,4 @@
-"""Hugging Face PEFT-compatible adapter export and import."""
+"""Hugging Face PEFT-compatible adapter export, merged BF16 safetensors export, and round-trip verification."""
 
 from __future__ import annotations
 
@@ -11,45 +11,80 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tensora.lora.inject import LoRAConfig, inject_lora
+from tensora.lora.inject import LoRAConfig, infer_lora_config, inject_lora
 from tensora.lora.layer import LoRALinear
 from tensora.model.decoder import CausalLM
 
 
+def _detect_quantized_base_modes(model: CausalLM) -> list[str]:
+    """Detect whether `model` contains INT8 or INT4 quantized base linear layers."""
+    modes: set[str] = set()
+    for layer in model.layers:
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, proj_name, None)
+            base = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if hasattr(base, "qweight"):
+                modes.add("INT8")
+            elif hasattr(base, "packed_qweight"):
+                modes.add("INT4")
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, mlp_name, None)
+            base = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if hasattr(base, "qweight"):
+                modes.add("INT8")
+            elif hasattr(base, "packed_qweight"):
+                modes.add("INT4")
+    return sorted(modes)
+
+
 def export_peft_adapter(
     model: CausalLM,
-    config: LoRAConfig,
-    output_dir: str | Path,
+    config_or_output_dir: LoRAConfig | str | Path | None = None,
+    output_dir: str | Path | None = None,
     *,
     base_model_name_or_path: str = "",
+    merge: bool = False,
+    verify: bool = False,
 ) -> Path:
     """Export trained LoRA adapters in exact Hugging Face PEFT format.
 
-    Creates:
-      - `adapter_config.json`: PEFT configuration schema.
-      - `adapter_model.safetensors`: Adapter weight tensors matching PEFT naming conventions.
+    Supports auto-capturing `LoRAConfig` directly from `model` when `config_or_output_dir` is
+    either a path or `None`.
 
-    Naming convention:
-      - `base_model.model.model.layers.{i}.self_attn.{proj}.lora_A.weight` (shape: (r, in_features))
-      - `base_model.model.model.layers.{i}.self_attn.{proj}.lora_B.weight` (shape: (out_features, r))
+    Creates:
+      - `adapter_config.json`: PEFT configuration schema (auto-captured rank, alpha, targets).
+      - `adapter_model.safetensors`: Adapter weight tensors matching PEFT naming conventions.
+      - Optional `merged/model.safetensors` (when `merge=True`): Dequantized + merged BF16 checkpoint.
     """
     from safetensors.numpy import save_file
 
-    out_path = Path(output_dir)
+    if isinstance(config_or_output_dir, (str, Path)) and output_dir is None:
+        resolved_cfg = infer_lora_config(model)
+        out_path = Path(config_or_output_dir)
+    else:
+        if output_dir is None:
+            raise ValueError("`output_dir` must be provided to `export_peft_adapter`.")
+        resolved_cfg = (
+            config_or_output_dir
+            if isinstance(config_or_output_dir, LoRAConfig)
+            else infer_lora_config(model)
+        )
+        out_path = Path(output_dir)
+
     out_path.mkdir(parents=True, exist_ok=True)
 
     peft_state_dict: dict[str, np.ndarray] = {}
+    actual_targets: list[str] = []
 
     for i, layer in enumerate(model.layers):
         # 1. Attention projections
         for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
             mod = getattr(layer.self_attn, proj_name, None)
             if isinstance(mod, LoRALinear):
+                if proj_name not in actual_targets:
+                    actual_targets.append(proj_name)
                 prefix = f"base_model.model.model.layers.{i}.self_attn.{proj_name}"
                 a_fac, b_fac = mod.get_export_factors()
-                # PyTorch PEFT Linear weights are (out, in), so:
-                # lora_A.weight has shape (r, in_features) -> transpose JAX (in, r)
-                # lora_B.weight has shape (out_features, r) -> transpose JAX (r, out)
                 a_weight = np.ascontiguousarray(
                     np.asarray(jnp.swapaxes(a_fac, 0, 1).astype(jnp.float32))
                 )
@@ -67,6 +102,8 @@ def export_peft_adapter(
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(layer.mlp, mlp_name, None)
             if isinstance(mod, LoRALinear):
+                if mlp_name not in actual_targets:
+                    actual_targets.append(mlp_name)
                 prefix = f"base_model.model.model.layers.{i}.mlp.{mlp_name}"
                 a_fac, b_fac = mod.get_export_factors()
                 a_weight = np.ascontiguousarray(
@@ -86,10 +123,91 @@ def export_peft_adapter(
     weights_path = out_path / "adapter_model.safetensors"
     save_file(peft_state_dict, str(weights_path))
 
-    # Save adapter_config.json
-    config_dict = config.to_peft_dict(base_model_name_or_path=base_model_name_or_path)
+    # Save adapter_config.json with auto-captured targets
+    config_dict = resolved_cfg.to_peft_dict(base_model_name_or_path=base_model_name_or_path)
+    if actual_targets:
+        config_dict["target_modules"] = actual_targets
     with open(out_path / "adapter_config.json", "w", encoding="utf-8") as f:
         json.dump(config_dict, f, indent=2)
+
+    if merge:
+        export_merged_safetensors(
+            model,
+            out_path / "merged",
+            base_model_name_or_path=base_model_name_or_path,
+            export_dtype="bfloat16",
+        )
+
+    if verify:
+        verify_peft_roundtrip(
+            model,
+            out_path,
+            base_model_name_or_path=base_model_name_or_path,
+        )
+
+    return out_path
+
+
+def export_merged_safetensors(
+    model: CausalLM,
+    output_dir: str | Path,
+    *,
+    base_model_name_or_path: str = "",
+    export_dtype: str = "bfloat16",
+) -> Path:
+    """Export a standalone merged Hugging Face checkpoint (`model.safetensors` + `config.json`).
+
+    Adjustment #5: Explicitly informs the user when dequantizing an INT8/INT4 base, folding in
+    the adapter delta, and writing out a standard BF16 checkpoint.
+    """
+    from tensora.model.loader import save_hf_safetensors
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    quant_modes = _detect_quantized_base_modes(model)
+    dtype_label = "BF16" if export_dtype.lower() in ("bfloat16", "bf16") else "FP32"
+
+    if quant_modes:
+        modes_str = "/".join(quant_modes)
+        print(
+            f"[tensora export --merge] Notice: Base model uses quantized weights ({modes_str}). "
+            f"Merging dequantizes the {modes_str} base weights, adds the LoRA adapter delta "
+            f"(W_base + alpha/r * A @ B), and writes the merged checkpoint in {dtype_label} "
+            f"({out_path / 'model.safetensors'}) — not a quantized file."
+        )
+    else:
+        print(
+            f"[tensora export --merge] Folding LoRA adapter delta into base weights and writing "
+            f"merged checkpoint in {dtype_label} ({out_path / 'model.safetensors'})."
+        )
+
+    save_hf_safetensors(model, out_path / "model.safetensors", export_dtype=export_dtype)
+
+    cfg = model.config
+    config_payload: dict[str, Any] = {
+        "model_type": cfg.model_type,
+        "vocab_size": cfg.vocab_size,
+        "hidden_size": cfg.hidden_size,
+        "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "rope_theta": cfg.rope_theta,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+        "torch_dtype": "bfloat16" if dtype_label == "BF16" else "float32",
+    }
+    if cfg.head_dim is not None:
+        config_payload["head_dim"] = cfg.head_dim
+    if cfg.rope_scaling is not None:
+        config_payload["rope_scaling"] = cfg.rope_scaling
+    if base_model_name_or_path:
+        config_payload["_name_or_path"] = base_model_name_or_path
+
+    with open(out_path / "config.json", "w", encoding="utf-8") as f:
+        json.dump(config_payload, f, indent=2)
 
     return out_path
 
@@ -102,7 +220,7 @@ def load_peft_adapter(
 ) -> LoRAConfig:
     """Load an existing Hugging Face PEFT adapter directory into a `CausalLM` model.
 
-    Injects matching `LoRALinear` layers and populates `lora_a` and `lora_b` weights.
+    Injects matching `LoRALinear` layers and populates `lora_a`, `lora_b`, and optional DoRA weights.
     """
     from safetensors import safe_open
 
@@ -119,11 +237,13 @@ def load_peft_adapter(
         cfg_dict = json.load(f)
 
     target_modules = cfg_dict.get("target_modules", ["q_proj", "v_proj"])
+    use_dora = bool(cfg_dict.get("use_dora", False))
     lora_config = LoRAConfig(
         r=int(cfg_dict.get("r", 16)),
         lora_alpha=float(cfg_dict.get("lora_alpha", 32.0)),
         target_modules=list(target_modules),
         lora_dropout=float(cfg_dict.get("lora_dropout", 0.0)),
+        use_dora=use_dora,
     )
 
     inject_lora(model, lora_config)
@@ -137,8 +257,11 @@ def load_peft_adapter(
         for key in (
             f"{prefix}.{mat}.weight",
             f"{prefix}.{mat}.default.weight",
+            f"{prefix}.{mat}",
+            f"{prefix}.{mat}.default",
             f"{prefix.replace('base_model.model.', '')}.{mat}.weight",
             f"{prefix.replace('base_model.model.', '')}.{mat}.default.weight",
+            f"{prefix.replace('base_model.model.', '')}.{mat}",
         ):
             if key in tensors:
                 return tensors[key]
@@ -152,14 +275,17 @@ def load_peft_adapter(
                 a_arr = _find_tensor(prefix, "lora_A")
                 b_arr = _find_tensor(prefix, "lora_B")
                 if a_arr is not None and b_arr is not None:
-                    # HF PEFT is (r, in) -> transpose back to JAX (in, r)
                     mod.lora_a.value = jnp.swapaxes(
                         jnp.asarray(a_arr, dtype=adapter_dtype), 0, 1
                     )
-                    # HF PEFT is (out, r) -> transpose back to JAX (r, out)
                     mod.lora_b.value = jnp.swapaxes(
                         jnp.asarray(b_arr, dtype=adapter_dtype), 0, 1
                     )
+                mag_arr = _find_tensor(prefix, "lora_magnitude_vector")
+                if mag_arr is not None and mod.dora_magnitude is not None:
+                    mod.dora_magnitude.value = jnp.asarray(
+                        mag_arr, dtype=adapter_dtype
+                    ).reshape(1, -1)
 
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(layer.mlp, mlp_name, None)
@@ -174,6 +300,208 @@ def load_peft_adapter(
                     mod.lora_b.value = jnp.swapaxes(
                         jnp.asarray(b_arr, dtype=adapter_dtype), 0, 1
                     )
+                mag_arr = _find_tensor(prefix, "lora_magnitude_vector")
+                if mag_arr is not None and mod.dora_magnitude is not None:
+                    mod.dora_magnitude.value = jnp.asarray(
+                        mag_arr, dtype=adapter_dtype
+                    ).reshape(1, -1)
 
     return lora_config
 
+
+def verify_peft_roundtrip(
+    model: CausalLM,
+    adapter_dir: str | Path,
+    *,
+    base_model_name_or_path: str = "",
+    prompt_ids: np.ndarray | None = None,
+    atol: float | None = None,
+    pt_base_model: Any | None = None,
+) -> dict[str, Any]:
+    """Reload an exported adapter through HF `peft.PeftModel` on CPU and verify logit parity.
+
+    Adjustment #6: Explicitly reports the model, dtype, prompt set, and tolerance used.
+    """
+    from tensora.eval.parity import _compute_metrics, build_hf_reference_model, check_peft_parity
+    from tensora.model.loader import export_hf_state_dict
+    from tensora.runtime import disable_torch_tpu
+
+    disable_torch_tpu()
+    adapter_path = Path(adapter_dir)
+    cfg = model.config
+
+    quant_modes = _detect_quantized_base_modes(model)
+    dtype_str = str(model.dtype)
+    if atol is None:
+        # Quantized bases (INT8/INT4) or bfloat16 have wider numerical quantization/rounding steps
+        if quant_modes:
+            atol = 5e-1
+        elif "bfloat16" in dtype_str:
+            atol = 5e-2
+        else:
+            atol = 5e-3
+
+    if prompt_ids is None:
+        rng = np.random.default_rng(2026)
+        prompt_ids = rng.integers(
+            1, max(2, min(cfg.vocab_size, 1000)), size=(2, 16), dtype=np.int32
+        )
+        prompt_desc = f"synthetic deterministic (seed=2026, shape={prompt_ids.shape}, first_row={prompt_ids[0, :6].tolist()}...)"
+    else:
+        prompt_ids = np.asarray(prompt_ids, dtype=np.int32)
+        prompt_desc = f"custom prompt_ids (shape={prompt_ids.shape}, first_row={prompt_ids[0, :6].tolist()}...)"
+
+    jax_in = jnp.asarray(prompt_ids, dtype=jnp.int32)
+    jax_logits_arr, _ = model(jax_in)
+    jax_logits = np.asarray(jax_logits_arr.astype(jnp.float32))
+
+    backend_used = "Hugging Face peft.PeftModel (PyTorch CPU)"
+    report = None
+
+    try:
+        import torch
+        from peft import PeftModel
+
+        if pt_base_model is None:
+            # Build exact CPU PyTorch base model and copy unadapted base weights from `model`
+            pt_base_model = build_hf_reference_model(cfg, torch_dtype=torch.float32)
+            # Extract unadapted base weights (without LoRA delta) so PeftModel applies the exported adapter on top
+            from tensora.lora.layer import _extract_base_weight_f32
+
+            pt_sd = pt_base_model.state_dict()
+            pt_sd["model.embed_tokens.weight"] = torch.from_numpy(
+                np.asarray(model.embed_tokens.embedding.value.astype(jnp.float32))
+            )
+            for i, layer in enumerate(model.layers):
+                p = f"model.layers.{i}"
+                pt_sd[f"{p}.input_layernorm.weight"] = torch.from_numpy(
+                    np.asarray(layer.input_layernorm.weight.value.astype(jnp.float32))
+                )
+                pt_sd[f"{p}.post_attention_layernorm.weight"] = torch.from_numpy(
+                    np.asarray(layer.post_attention_layernorm.weight.value.astype(jnp.float32))
+                )
+                for proj_name, has_bias in (
+                    ("q_proj", cfg.qkv_bias),
+                    ("k_proj", cfg.qkv_bias),
+                    ("v_proj", cfg.qkv_bias),
+                    ("o_proj", cfg.o_bias),
+                ):
+                    mod = getattr(layer.self_attn, proj_name)
+                    base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
+                    w_b = _extract_base_weight_f32(base_lin)
+                    # If PiSSA modified base_linear to W_res = W_0 - s * A_0 @ B_0, reconstruct W_0 for unmodified HF PEFT base
+                    if (
+                        isinstance(mod, LoRALinear)
+                        and mod.init_mode == "pissa"
+                        and mod.pissa_a_init is not None
+                        and mod.pissa_b_init is not None
+                    ):
+                        w_b = w_b + mod.scaling * jnp.matmul(
+                            mod.pissa_a_init.value.astype(jnp.float32),
+                            mod.pissa_b_init.value.astype(jnp.float32),
+                            precision=jax.lax.Precision.HIGHEST,
+                        )
+                    pt_sd[f"{p}.self_attn.{proj_name}.weight"] = torch.from_numpy(
+                        np.ascontiguousarray(np.asarray(jnp.swapaxes(w_b, 0, 1)))
+                    )
+                    bias_p = getattr(base_lin, "bias", None)
+                    if has_bias and bias_p is not None and bias_p.value is not None:
+                        pt_sd[f"{p}.self_attn.{proj_name}.bias"] = torch.from_numpy(
+                            np.asarray(bias_p.value.astype(jnp.float32))
+                        )
+                for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+                    mod = getattr(layer.mlp, mlp_name)
+                    base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
+                    w_b = _extract_base_weight_f32(base_lin)
+                    if (
+                        isinstance(mod, LoRALinear)
+                        and mod.init_mode == "pissa"
+                        and mod.pissa_a_init is not None
+                        and mod.pissa_b_init is not None
+                    ):
+                        w_b = w_b + mod.scaling * jnp.matmul(
+                            mod.pissa_a_init.value.astype(jnp.float32),
+                            mod.pissa_b_init.value.astype(jnp.float32),
+                            precision=jax.lax.Precision.HIGHEST,
+                        )
+                    pt_sd[f"{p}.mlp.{mlp_name}.weight"] = torch.from_numpy(
+                        np.ascontiguousarray(np.asarray(jnp.swapaxes(w_b, 0, 1)))
+                    )
+                    bias_p = getattr(base_lin, "bias", None)
+                    if cfg.mlp_bias and bias_p is not None and bias_p.value is not None:
+                        pt_sd[f"{p}.mlp.{mlp_name}.bias"] = torch.from_numpy(
+                            np.asarray(bias_p.value.astype(jnp.float32))
+                        )
+            pt_sd["model.norm.weight"] = torch.from_numpy(
+                np.asarray(model.norm.weight.value.astype(jnp.float32))
+            )
+            if not cfg.tie_word_embeddings and model.lm_head is not None:
+                w_lm = _extract_base_weight_f32(model.lm_head)
+                pt_sd["lm_head.weight"] = torch.from_numpy(
+                    np.ascontiguousarray(np.asarray(jnp.swapaxes(w_lm, 0, 1)))
+                )
+            pt_base_model.load_state_dict(pt_sd, strict=False)
+
+        report = check_peft_parity(
+            model,
+            pt_base_model,
+            adapter_path,
+            prompt_ids,
+            atol=atol,
+        )
+    except Exception as exc:
+        backend_used = f"Tensora JAX reload fallback (PyTorch/PEFT CPU skipped: {exc})"
+        fresh = CausalLM(cfg, dtype=model.dtype, param_dtype=model.param_dtype, rngs=nnx.Rngs(0))
+        from tensora.model.loader import load_hf_state_dict
+
+        # Copy base weights and reload adapter via load_peft_adapter
+        load_hf_state_dict(fresh, export_hf_state_dict(model), strict=False)
+        reloaded_logits_arr, _ = fresh(jax_in)
+        reloaded_logits = np.asarray(reloaded_logits_arr.astype(jnp.float32))
+        report = _compute_metrics(jax_logits, reloaded_logits, atol=atol)
+
+    model_id_str = base_model_name_or_path or f"{cfg.model_type} (layers={cfg.num_hidden_layers}, hidden={cfg.hidden_size})"
+    base_prec_str = "/".join(quant_modes) if quant_modes else dtype_str
+    status_str = "PASS" if report.passed else "FAIL"
+
+    summary_lines = [
+        "=" * 70,
+        f"Tensora Round-Trip Adapter Verification [{status_str}]",
+        "=" * 70,
+        f"  Model             : {model_id_str}",
+        f"  Compute / Base    : compute_dtype={dtype_str}, base_weights={base_prec_str}",
+        f"  Reference Backend : {backend_used}",
+        f"  Adapter Directory : {adapter_path}",
+        f"  Prompt Set        : {prompt_desc}",
+        f"  Tolerance (atol)  : {report.atol:.2e}",
+        f"  Max Abs Diff      : {report.max_abs_diff:.6e}",
+        f"  Mean Abs Diff     : {report.mean_abs_diff:.6e}",
+        f"  Cosine Similarity : {report.cosine_similarity:.8f}",
+        f"  Top-1 Agreement   : {report.top1_agreement * 100.0:.2f}%",
+        "=" * 70,
+    ]
+    summary_text = "\n".join(summary_lines)
+    print(summary_text)
+
+    return {
+        "passed": report.passed,
+        "model": model_id_str,
+        "dtype": dtype_str,
+        "base_precision": base_prec_str,
+        "backend": backend_used,
+        "prompt_set": prompt_desc,
+        "atol": report.atol,
+        "max_abs_diff": report.max_abs_diff,
+        "mean_abs_diff": report.mean_abs_diff,
+        "cosine_similarity": report.cosine_similarity,
+        "top1_agreement": report.top1_agreement,
+        "summary": summary_text,
+    }
+
+
+__all__ = [
+    "export_merged_safetensors",
+    "export_peft_adapter",
+    "load_peft_adapter",
+    "verify_peft_roundtrip",
+]

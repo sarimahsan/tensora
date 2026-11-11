@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple, Sequence
+from typing import Any, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -152,4 +152,122 @@ def create_packed_batches(
         )
 
     return batches
+
+
+def inspect_loss_mask(packed_batches: Sequence[PackedBatch]) -> dict[str, int | float]:
+    """Compute token statistics for completion-only loss masking across packed batches."""
+    total_positions = 0
+    non_pad_tokens = 0
+    trained_tokens = 0
+
+    for batch in packed_batches:
+        seg = np.asarray(batch.segment_ids)
+        mask = np.asarray(batch.loss_mask)
+        total_positions += int(seg.size)
+        non_pad_tokens += int(np.sum(seg > 0))
+        trained_tokens += int(np.sum(mask > 0.0))
+
+    masked_prompt_tokens = max(0, non_pad_tokens - trained_tokens)
+    pad_tokens = max(0, total_positions - non_pad_tokens)
+    trained_fraction_non_pad = (
+        trained_tokens / float(non_pad_tokens) if non_pad_tokens > 0 else 0.0
+    )
+    trained_fraction_total = (
+        trained_tokens / float(total_positions) if total_positions > 0 else 0.0
+    )
+    packing_efficiency = (
+        non_pad_tokens / float(total_positions) if total_positions > 0 else 0.0
+    )
+
+    return {
+        "total_positions": total_positions,
+        "non_pad_tokens": non_pad_tokens,
+        "trained_tokens": trained_tokens,
+        "masked_prompt_tokens": masked_prompt_tokens,
+        "pad_tokens": pad_tokens,
+        "trained_fraction_non_pad": trained_fraction_non_pad,
+        "trained_fraction_total": trained_fraction_total,
+        "packing_efficiency": packing_efficiency,
+    }
+
+
+def format_loss_mask_preview(
+    packed_batches: Sequence[PackedBatch],
+    tokenizer: Any | None = None,
+    *,
+    max_samples: int = 2,
+) -> str:
+    """Format a human-readable loss-mask preview showing masked (-100) vs trained tokens."""
+    stats = inspect_loss_mask(packed_batches)
+    trained_pct = stats["trained_fraction_non_pad"] * 100.0
+    total_pct = stats["trained_fraction_total"] * 100.0
+    pack_eff = stats["packing_efficiency"] * 100.0
+
+    lines = [
+        "=== Loss-Mask & Sequence Packing Preview ===",
+        (
+            f"  Trained Target Tokens : {stats['trained_tokens']:,} / {stats['non_pad_tokens']:,} "
+            f"active tokens ({trained_pct:.1f}% of non-pad, {total_pct:.1f}% of total buffer)"
+        ),
+        (
+            f"  Masked Prompt Tokens  : {stats['masked_prompt_tokens']:,} (label = -100) | "
+            f"Pad Tokens: {stats['pad_tokens']:,} | Packing Efficiency: {pack_eff:.1f}%"
+        ),
+    ]
+
+    if stats["trained_tokens"] == 0:
+        lines.append(
+            "  [WARNING] 0.0% of tokens are trained on (all labels are -100)! "
+            "Check your chat template or completion formatting."
+        )
+    elif stats["trained_fraction_non_pad"] > 0.95:
+        lines.append(
+            "  [WARNING] >95% of non-pad tokens are trained on! "
+            "Prompt tokens may not be masked out of the loss."
+        )
+
+    if not packed_batches or max_samples <= 0:
+        return "\n".join(lines)
+
+    first_batch = packed_batches[0]
+    inputs_np = np.asarray(first_batch.input_ids[0])
+    mask_np = np.asarray(first_batch.loss_mask[0])
+    seg_np = np.asarray(first_batch.segment_ids[0])
+
+    unique_segs = [int(s) for s in np.unique(seg_np) if s > 0][:max_samples]
+
+    def _decode(toks: list[int]) -> str:
+        if not toks:
+            return ""
+        if tokenizer is not None and hasattr(tokenizer, "decode"):
+            text = str(tokenizer.decode(toks, skip_special_tokens=False))
+        else:
+            text = " ".join(str(t) for t in toks)
+        text = text.replace("\n", "\\n")
+        return (text[:80] + "...") if len(text) > 83 else text
+
+    for idx, seg_id in enumerate(unique_segs, start=1):
+        positions = np.where(seg_np == seg_id)[0]
+        if len(positions) == 0:
+            continue
+        start_pos = int(positions[0])
+        end_pos = int(positions[-1]) + 1
+
+        prompt_toks: list[int] = [int(inputs_np[start_pos])]
+        target_toks: list[int] = []
+        for p in range(start_pos, end_pos - 1):
+            next_tok = int(inputs_np[p + 1])
+            if mask_np[p] > 0.0:
+                target_toks.append(next_tok)
+            else:
+                prompt_toks.append(next_tok)
+
+        lines.append(
+            f"  [Sample {idx} | seg={seg_id}] "
+            f"[-100 MASKED ({len(prompt_toks)} tok): \"{_decode(prompt_toks)}\"] "
+            f"-> [TRAIN ({len(target_toks)} tok): \"{_decode(target_toks)}\"]"
+        )
+
+    return "\n".join(lines)
+
 

@@ -180,11 +180,120 @@ def disable_torch_tpu() -> None:
             pass
 
 
+def _count_cache_entries(cache_dir: str) -> int:
+    """Count cached XLA compilation files in a local or Drive directory."""
+    if cache_dir.startswith("gs://"):
+        return -1
+    path = Path(cache_dir)
+    if not path.is_dir():
+        return 0
+    try:
+        return sum(1 for p in path.rglob("*") if p.is_file())
+    except OSError:
+        return 0
+
+
+def configure_compilation_cache(
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Configure JAX persistent compilation cache, preferring GCS or mounted Google Drive.
+
+    On ephemeral Colab/Kaggle VMs, `/tmp` is wiped when the VM resets. If a GCS path
+    (`TENSORA_CACHE_DIR=gs://...`) or mounted Google Drive (`/content/drive/MyDrive`) is
+    available, Tensora defaults the compilation cache there so subsequent runs skip XLA
+    compilation.
+    """
+    import jax
+
+    env_dir = os.environ.get("TENSORA_CACHE_DIR") or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    drive_mount = Path("/content/drive/MyDrive")
+    kaggle_working = Path("/kaggle/working")
+
+    if cache_dir is not None:
+        resolved = str(cache_dir)
+        source = "explicit"
+        persistent = resolved.startswith("gs://") or "/drive/" in resolved
+    elif env_dir:
+        resolved = env_dir
+        source = "env(TENSORA_CACHE_DIR)"
+        persistent = True
+    elif drive_mount.is_dir():
+        resolved = str(drive_mount / ".cache" / "tensora_jax_cache")
+        source = "colab_google_drive"
+        persistent = True
+    elif kaggle_working.is_dir():
+        resolved = str(kaggle_working / ".tensora_jax_cache")
+        source = "kaggle_working"
+        persistent = True
+    else:
+        resolved = "/tmp/tensora_jax_cache"
+        source = "ephemeral_local_tmp"
+        persistent = False
+
+    if not resolved.startswith("gs://"):
+        try:
+            Path(resolved).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    entries_before = _count_cache_entries(resolved)
+
+    try:
+        jax.config.update("jax_compilation_cache_dir", resolved)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+        jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    except Exception:
+        pass
+
+    return {
+        "cache_dir": resolved,
+        "source": source,
+        "persistent_across_vms": persistent,
+        "entries_before": entries_before,
+    }
+
+
+def check_compilation_cache_status(
+    cache_info: dict[str, Any],
+    first_step_time_s: float | None = None,
+) -> dict[str, Any]:
+    """Determine whether the JAX compilation cache hit or missed after compilation."""
+    cache_dir = str(cache_info.get("cache_dir", "/tmp/tensora_jax_cache"))
+    before = int(cache_info.get("entries_before", 0))
+    after = _count_cache_entries(cache_dir)
+
+    if after < 0:
+        # GCS bucket: infer from compile latency if available
+        status = (
+            "HIT (inferred from fast startup)"
+            if (first_step_time_s is not None and first_step_time_s < 5.0)
+            else "GCS_ACTIVE"
+        )
+        new_entries = 0
+    elif after > before:
+        status = "MISS (compiled & wrote to cache)"
+        new_entries = after - before
+    elif before > 0 and after == before:
+        status = "HIT (loaded from persistent cache)"
+        new_entries = 0
+    else:
+        status = "MISS"
+        new_entries = 0
+
+    return {
+        **cache_info,
+        "entries_after": after,
+        "new_entries": new_entries,
+        "status": status,
+    }
+
+
 def init_devices(
     kill_stale: bool = False,
     *,
     reexec_on_kill: bool = False,
     allow_kill_kernel: bool = False,
+    cache_dir: str | Path | None = None,
 ) -> list[Any]:
     """Initialize and return JAX devices with actionable diagnostics on TPU lock conflicts.
 
@@ -326,6 +435,8 @@ def init_devices(
 __all__ = [
     "TPUBusyError",
     "apply_jax_compat_shims",
+    "check_compilation_cache_status",
+    "configure_compilation_cache",
     "disable_torch_tpu",
     "init_devices",
 ]
