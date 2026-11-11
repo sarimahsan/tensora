@@ -203,7 +203,7 @@ class Trainer:
         @nnx.jit
         def _eval_step(model: CausalLM, batch: PackedBatch) -> jax.Array:
             self.eval_compile_count += 1
-            return compute_loss(model, batch, use_chunked_loss=False)
+            return compute_loss(model, batch, use_chunked_loss=True)
 
         self._jitted_eval = _eval_step
 
@@ -217,6 +217,13 @@ class Trainer:
             self.decode_bucket_compiles[bucket_len] = (
                 self.decode_bucket_compiles.get(bucket_len, 0) + 1
             )
+            if hasattr(model, "forward_hidden") and hasattr(model, "_compute_logits"):
+                # Avoid materializing the full [1, bucket_len, vocab] logit buffer by projecting
+                # only the final active position to vocabulary logits
+                hidden = model.forward_hidden(padded_ids)
+                h_last = jnp.take(hidden, last_pos, axis=1)  # shape (batch, hidden_dim)
+                logits_last = model._compute_logits(h_last[:, None, :])  # shape (batch, 1, vocab)
+                return jnp.argmax(logits_last[0, 0, :])
             logits, _ = model(padded_ids)
             return jnp.argmax(logits[0, last_pos, :])
 
