@@ -257,3 +257,4 @@ def test_mfu_numeric_path_peak_selection_and_dated_cost_table() -> None:
     )
     assert res_v6e_w8a8["peak_tflops"] == 1836.0
     assert res_v6e_w8a8["peak_unit"] == "INT8 TOPS"
+
