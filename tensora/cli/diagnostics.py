@@ -351,9 +351,9 @@ def estimate_plan(
     )
     active_activations_mb = act_with_remat_mb if should_remat else act_no_remat_mb
 
-    # Dense FP32 logits (batch * seq_len * vocab * 4 bytes) vs Chunked CE (4096 tokens * vocab * 4 bytes)
-    dense_logits_mb = (tokens_per_batch * vocab * 4.0) / (1024.0**2)
-    chunk_tokens = min(tokens_per_batch, 4096)
+    # Dense FP32 logits + log_probs (2 * batch * seq_len * vocab * 4 bytes) vs Chunked CE (128-token scan chunk)
+    dense_logits_mb = (2.0 * tokens_per_batch * vocab * 4.0) / (1024.0**2)
+    chunk_tokens = min(tokens_per_batch, 128)
     chunked_logits_mb = (chunk_tokens * vocab * 4.0) / (1024.0**2)
     chunked_ce_savings_mb = max(0.0, dense_logits_mb - chunked_logits_mb)
 

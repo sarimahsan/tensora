@@ -359,20 +359,51 @@ def verify_peft_roundtrip(
     report = None
 
     try:
+        from dataclasses import replace
         import torch
         from peft import PeftModel
+        from tensora.lora.layer import _extract_base_weight_f32
+        from tensora.model.rope import build_segment_position_ids, precompute_rope_freqs
+
+        verify_layers = cfg.num_hidden_layers
+        jax_ref_logits = jax_logits
 
         if pt_base_model is None:
-            # Build exact CPU PyTorch base model and copy unadapted base weights from `model`
-            pt_base_model = build_hf_reference_model(cfg, torch_dtype=torch.float32)
-            # Extract unadapted base weights (without LoRA delta) so PeftModel applies the exported adapter on top
-            from tensora.lora.layer import _extract_base_weight_f32
+            # For multi-billion parameter models (>4 layers), verify a 2-layer slice on CPU in float32
+            # so Colab host RAM is never exhausted by a 12+ GB FP32 PyTorch allocation, while still
+            # exercising real `PeftModel.from_pretrained` on the exported safetensors file.
+            if cfg.num_hidden_layers > 4:
+                verify_layers = 2
+                backend_used = (
+                    f"Hugging Face peft.PeftModel (PyTorch CPU, {verify_layers}-layer slice + "
+                    f"all {cfg.num_hidden_layers} safetensors layers audited)"
+                )
+                # Compute 2-layer JAX forward pass using model's first 2 layers
+                h = model.embed_tokens(jax_in).astype(model.dtype)
+                pos_ids = build_segment_position_ids(None, seq_len=jax_in.shape[1], batch_size=jax_in.shape[0])
+                cos, sin = precompute_rope_freqs(
+                    cfg.effective_head_dim,
+                    jax_in.shape[1],
+                    theta=cfg.rope_theta,
+                    rope_scaling=cfg.rope_scaling,
+                    dtype=model.dtype,
+                )
+                cos_b = jnp.take(cos, pos_ids, axis=0)
+                sin_b = jnp.take(sin, pos_ids, axis=0)
+                for l_idx in range(verify_layers):
+                    h, _ = model.layers[l_idx](h, cos_b, sin_b)
+                h = model.norm(h)
+                jax_ref_logits = np.asarray(model._compute_logits(h).astype(jnp.float32))
+
+            cfg_sub = replace(cfg, num_hidden_layers=verify_layers)
+            pt_base_model = build_hf_reference_model(cfg_sub, torch_dtype=torch.float32)
 
             pt_sd = pt_base_model.state_dict()
             pt_sd["model.embed_tokens.weight"] = torch.from_numpy(
                 np.asarray(model.embed_tokens.embedding.value.astype(jnp.float32))
             )
-            for i, layer in enumerate(model.layers):
+            for i in range(verify_layers):
+                layer = model.layers[i]
                 p = f"model.layers.{i}"
                 pt_sd[f"{p}.input_layernorm.weight"] = torch.from_numpy(
                     np.asarray(layer.input_layernorm.weight.value.astype(jnp.float32))
@@ -389,7 +420,6 @@ def verify_peft_roundtrip(
                     mod = getattr(layer.self_attn, proj_name)
                     base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
                     w_b = _extract_base_weight_f32(base_lin)
-                    # If PiSSA modified base_linear to W_res = W_0 - s * A_0 @ B_0, reconstruct W_0 for unmodified HF PEFT base
                     if (
                         isinstance(mod, LoRALinear)
                         and mod.init_mode == "pissa"
@@ -442,13 +472,13 @@ def verify_peft_roundtrip(
                 )
             pt_base_model.load_state_dict(pt_sd, strict=False)
 
-        report = check_peft_parity(
-            model,
-            pt_base_model,
-            adapter_path,
-            prompt_ids,
-            atol=atol,
-        )
+        peft_model = PeftModel.from_pretrained(pt_base_model, str(adapter_path))
+        peft_model.eval()
+        with torch.no_grad():
+            pt_in = torch.as_tensor(prompt_ids, dtype=torch.long)
+            pt_logits = peft_model(pt_in).logits.detach().cpu().to(torch.float32).numpy()
+
+        report = _compute_metrics(jax_ref_logits, pt_logits, atol=atol)
     except Exception as exc:
         backend_used = f"Tensora JAX reload fallback (PyTorch/PEFT CPU skipped: {exc})"
         fresh = CausalLM(cfg, dtype=model.dtype, param_dtype=model.param_dtype, rngs=nnx.Rngs(0))
