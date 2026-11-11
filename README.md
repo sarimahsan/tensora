@@ -4,6 +4,8 @@
 
 > **Tensora is built for engineers and researchers who want a Cloud TPU run to behave with the reliability and ergonomics of a GPU run:** one command takes a Hugging Face model and dataset to a verified Hugging Face adapter without conversion scripts, compiles once and asserts it, validates mesh and memory headroom before spending quota, and reports tokens/sec/chip, hardware MFU, and dollar cost per run so regressions are never silent.
 
+*For an in-depth architectural guide, empirical benchmarks, and engineering constraints, see [`docs/TENSORA_OVERVIEW.md`](docs/TENSORA_OVERVIEW.md).*
+
 ---
 
 ## Why Tensora?
