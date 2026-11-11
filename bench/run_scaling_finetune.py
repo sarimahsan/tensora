@@ -271,12 +271,17 @@ def run_scaling_experiment(
     )
     from transformers import AutoTokenizer
 
+    resolved_targets = list(target_modules) if target_modules else list(ALL_LINEAR_MODULES)
+
     if learning_rate is None:
-        actual_lr = 5e-5 if init_mode == "pissa" else 3e-4
+        if init_mode == "pissa":
+            actual_lr = 5e-5
+        elif len(resolved_targets) >= 5 and dataset.lower() not in ("sql", "b-mc2/sql-create-context"):
+            actual_lr = 1e-4
+        else:
+            actual_lr = 3e-4
     else:
         actual_lr = learning_rate
-
-    resolved_targets = list(target_modules) if target_modules else list(ALL_LINEAR_MODULES)
 
     mode_tags = [precision.upper()]
     if act_quant and precision.lower() == "int8":
@@ -502,10 +507,12 @@ def run_scaling_experiment(
     total_wall_time_s = time.perf_counter() - t_run_start
 
     # 8. Post-Fine-Tuning Evaluation
+    post_val_metrics: dict[str, Any] = {}
     if not skip_eval and (eval_samples > 0 or eval_packed_batches):
         print("\n7. Running Post-Fine-Tuning Evaluation...")
         if eval_packed_batches:
             post_val = trainer.evaluate(eval_packed_batches[: min(4, len(eval_packed_batches))])
+            post_val_metrics.update(post_val)
             pre_l_str = f"{pre_metrics['val_loss']:.4f}" if "val_loss" in pre_metrics else "N/A"
             pre_p_str = f"{pre_metrics['perplexity']:.2f}" if "perplexity" in pre_metrics else "N/A"
             print(f"  Held-Out Validation Loss: {pre_l_str} -> {post_val['val_loss']:.4f}")
@@ -541,13 +548,22 @@ def run_scaling_experiment(
         gradient_checkpointing=should_remat,
     )
 
+    win_k = min(3, len(losses))
+    init_loss_avg = sum(losses[:win_k]) / win_k
+    final_loss_avg = sum(losses[-win_k:]) / win_k
+
     print("\n" + "=" * 70)
     print("TRAINING, MFU & COST SUMMARY")
     print("=" * 70)
     print(f"Model ID              : {model_id}")
     print(f"Dataset               : {dataset}")
     print(f"Numeric Path          : {perf_cost['numeric_path']}")
-    print(f"Loss Delta            : {losses[0]:.4f} -> {losses[-1]:.4f}")
+    print(f"Train Loss (3-step)   : {init_loss_avg:.4f} -> {final_loss_avg:.4f} (step 1->end: {losses[0]:.4f} -> {losses[-1]:.4f})")
+    if "val_loss" in pre_metrics and "val_loss" in post_val_metrics:
+        print(
+            f"Held-Out Val Loss     : {pre_metrics['val_loss']:.4f} -> {post_val_metrics['val_loss']:.4f} "
+            f"(PPL: {pre_metrics['perplexity']:.2f} -> {post_val_metrics['perplexity']:.2f})"
+        )
     print(f"Compile Latency (1st) : {step_times[0]:.2f}s ({cache_status['status']})")
     print(f"Avg Steady Step Time  : {avg_steady_ms:.1f} ms")
     print(f"Steady Throughput     : {avg_tok_s:.1f} tokens/sec/chip")

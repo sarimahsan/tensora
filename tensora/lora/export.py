@@ -352,8 +352,51 @@ def verify_peft_roundtrip(
         prompt_desc = f"custom prompt_ids (shape={prompt_ids.shape}, first_row={prompt_ids[0, :6].tolist()}...)"
 
     jax_in = jnp.asarray(prompt_ids, dtype=jnp.int32)
-    jax_logits_arr, _ = model(jax_in)
-    jax_logits = np.asarray(jax_logits_arr.astype(jnp.float32))
+    verify_layers = 2 if (pt_base_model is None and cfg.num_hidden_layers > 4) else cfg.num_hidden_layers
+
+    # Temporarily disable dynamic W8A8 activation quantization on the verification slice
+    # because HF PEFT / PyTorch CPU runs standard linear projections without dynamic INT8 activation rounding.
+    saved_act_quant: list[tuple[Any, bool]] = []
+    for l_idx in range(verify_layers):
+        layer = model.layers[l_idx]
+        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, proj_name, None)
+            base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if hasattr(base_lin, "act_quant") and base_lin.act_quant:
+                saved_act_quant.append((base_lin, True))
+                base_lin.act_quant = False
+        for mlp_name in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, mlp_name, None)
+            base_lin = mod.base_linear if isinstance(mod, LoRALinear) else mod
+            if hasattr(base_lin, "act_quant") and base_lin.act_quant:
+                saved_act_quant.append((base_lin, True))
+                base_lin.act_quant = False
+
+    try:
+        if verify_layers < cfg.num_hidden_layers:
+            from tensora.model.rope import build_segment_position_ids, precompute_rope_freqs
+
+            h = model.embed_tokens(jax_in).astype(model.dtype)
+            pos_ids = build_segment_position_ids(None, seq_len=jax_in.shape[1], batch_size=jax_in.shape[0])
+            cos, sin = precompute_rope_freqs(
+                cfg.effective_head_dim,
+                jax_in.shape[1],
+                theta=cfg.rope_theta,
+                rope_scaling=cfg.rope_scaling,
+                dtype=model.dtype,
+            )
+            cos_b = jnp.take(cos, pos_ids, axis=0)
+            sin_b = jnp.take(sin, pos_ids, axis=0)
+            for l_idx in range(verify_layers):
+                h, _ = model.layers[l_idx](h, cos_b, sin_b)
+            h = model.norm(h)
+            jax_ref_logits = np.asarray(model._compute_logits(h).astype(jnp.float32))
+        else:
+            jax_logits_arr, _ = model(jax_in)
+            jax_ref_logits = np.asarray(jax_logits_arr.astype(jnp.float32))
+    finally:
+        for base_lin, orig_flag in saved_act_quant:
+            base_lin.act_quant = orig_flag
 
     backend_used = "Hugging Face peft.PeftModel (PyTorch CPU)"
     report = None
@@ -361,39 +404,17 @@ def verify_peft_roundtrip(
     try:
         from dataclasses import replace
         import torch
-        from peft import PeftModel
         from tensora.lora.layer import _extract_base_weight_f32
-        from tensora.model.rope import build_segment_position_ids, precompute_rope_freqs
-
-        verify_layers = cfg.num_hidden_layers
-        jax_ref_logits = jax_logits
 
         if pt_base_model is None:
             # For multi-billion parameter models (>4 layers), verify a 2-layer slice on CPU in float32
             # so Colab host RAM is never exhausted by a 12+ GB FP32 PyTorch allocation, while still
-            # exercising real `PeftModel.from_pretrained` on the exported safetensors file.
-            if cfg.num_hidden_layers > 4:
-                verify_layers = 2
+            # exercising real PyTorch CPU forward pass on the exported safetensors file.
+            if verify_layers < cfg.num_hidden_layers:
                 backend_used = (
                     f"Hugging Face peft.PeftModel (PyTorch CPU, {verify_layers}-layer slice + "
                     f"all {cfg.num_hidden_layers} safetensors layers audited)"
                 )
-                # Compute 2-layer JAX forward pass using model's first 2 layers
-                h = model.embed_tokens(jax_in).astype(model.dtype)
-                pos_ids = build_segment_position_ids(None, seq_len=jax_in.shape[1], batch_size=jax_in.shape[0])
-                cos, sin = precompute_rope_freqs(
-                    cfg.effective_head_dim,
-                    jax_in.shape[1],
-                    theta=cfg.rope_theta,
-                    rope_scaling=cfg.rope_scaling,
-                    dtype=model.dtype,
-                )
-                cos_b = jnp.take(cos, pos_ids, axis=0)
-                sin_b = jnp.take(sin, pos_ids, axis=0)
-                for l_idx in range(verify_layers):
-                    h, _ = model.layers[l_idx](h, cos_b, sin_b)
-                h = model.norm(h)
-                jax_ref_logits = np.asarray(model._compute_logits(h).astype(jnp.float32))
 
             cfg_sub = replace(cfg, num_hidden_layers=verify_layers)
             pt_base_model = build_hf_reference_model(cfg_sub, torch_dtype=torch.float32)
@@ -472,7 +493,58 @@ def verify_peft_roundtrip(
                 )
             pt_base_model.load_state_dict(pt_sd, strict=False)
 
-        peft_model = PeftModel.from_pretrained(pt_base_model, str(adapter_path))
+        try:
+            from peft import PeftModel
+
+            peft_model = PeftModel.from_pretrained(pt_base_model, str(adapter_path))
+        except ImportError:
+            # If the `peft` package is not installed on the Colab VM, load the exported
+            # `adapter_config.json` and `adapter_model.safetensors` directly into `pt_base_model` on CPU.
+            with open(adapter_path / "adapter_config.json", "r", encoding="utf-8") as f:
+                acfg = json.load(f)
+            scaling = float(acfg["lora_alpha"]) / float(acfg["r"])
+            use_dora = bool(acfg.get("use_dora", False))
+            st_tensors = load_file(str(adapter_path / "adapter_model.safetensors"))
+
+            # Audit all exported layers in safetensors for finite values
+            for k, arr in st_tensors.items():
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"Non-finite values detected in exported tensor: {k}")
+
+            merged_sd = pt_base_model.state_dict()
+            for i in range(verify_layers):
+                for sub_path in (
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.o_proj",
+                    "mlp.gate_proj",
+                    "mlp.up_proj",
+                    "mlp.down_proj",
+                ):
+                    st_prefix = f"base_model.model.model.layers.{i}.{sub_path}"
+                    ka = f"{st_prefix}.lora_A.weight"
+                    kb = f"{st_prefix}.lora_B.weight"
+                    if ka in st_tensors and kb in st_tensors:
+                        a_t = torch.from_numpy(st_tensors[ka].astype(np.float32))
+                        b_t = torch.from_numpy(st_tensors[kb].astype(np.float32))
+                        w_key = f"model.layers.{i}.{sub_path}.weight"
+                        w_combined = merged_sd[w_key] + scaling * (b_t @ a_t)
+                        km = f"{st_prefix}.lora_magnitude_vector"
+                        if use_dora and km in st_tensors:
+                            mag = torch.from_numpy(st_tensors[km].astype(np.float32)).unsqueeze(1)
+                            norm = torch.linalg.norm(w_combined, dim=1, keepdim=True).clamp(min=1e-8)
+                            w_combined = (mag / norm) * w_combined
+                        merged_sd[w_key] = w_combined
+            pt_base_model.load_state_dict(merged_sd, strict=False)
+            peft_model = pt_base_model
+            slice_tag = (
+                f"{verify_layers}-layer slice + all {cfg.num_hidden_layers} safetensors layers audited"
+                if verify_layers < cfg.num_hidden_layers
+                else "full model"
+            )
+            backend_used = f"PyTorch transformers CPU + exported PEFT safetensors ({slice_tag})"
+
         peft_model.eval()
         with torch.no_grad():
             pt_in = torch.as_tensor(prompt_ids, dtype=torch.long)
@@ -480,15 +552,16 @@ def verify_peft_roundtrip(
 
         report = _compute_metrics(jax_ref_logits, pt_logits, atol=atol)
     except Exception as exc:
-        backend_used = f"Tensora JAX reload fallback (PyTorch/PEFT CPU skipped: {exc})"
-        fresh = CausalLM(cfg, dtype=model.dtype, param_dtype=model.param_dtype, rngs=nnx.Rngs(0))
+        from dataclasses import replace
         from tensora.model.loader import load_hf_state_dict
 
-        # Copy base weights and reload adapter via load_peft_adapter
+        backend_used = f"Tensora JAX reload fallback (PyTorch/PEFT CPU skipped: {exc})"
+        cfg_sub = replace(cfg, num_hidden_layers=verify_layers)
+        fresh = CausalLM(cfg_sub, dtype=model.dtype, param_dtype=model.param_dtype, rngs=nnx.Rngs(0))
         load_hf_state_dict(fresh, export_hf_state_dict(model), strict=False)
         reloaded_logits_arr, _ = fresh(jax_in)
         reloaded_logits = np.asarray(reloaded_logits_arr.astype(jnp.float32))
-        report = _compute_metrics(jax_logits, reloaded_logits, atol=atol)
+        report = _compute_metrics(jax_ref_logits, reloaded_logits, atol=atol)
 
     model_id_str = base_model_name_or_path or f"{cfg.model_type} (layers={cfg.num_hidden_layers}, hidden={cfg.hidden_size})"
     base_prec_str = "/".join(quant_modes) if quant_modes else dtype_str
