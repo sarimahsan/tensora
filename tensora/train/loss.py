@@ -81,7 +81,14 @@ def _project_chunk_logits(
     transpose_weight: bool,
 ) -> jax.Array:
     """Compute float32 vocab logits for a single token chunk of shape (C, H) -> (C, V)."""
-    if transpose_weight:
+    if weight.dtype == jnp.int8:
+        from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
+
+        h_int8, h_scale = quantize_activation_int8(h_chunk)
+        rhs_dim = 1 if transpose_weight else 0
+        acc_i32 = _dot_int8_w8a8(h_int8, weight, rhs_contract_dim=rhs_dim)
+        raw = acc_i32.astype(jnp.float32) * h_scale.astype(jnp.float32)
+    elif transpose_weight:
         # Tied embedding weight has shape (V, H)
         raw = jax.lax.dot_general(
             h_chunk,
@@ -183,7 +190,14 @@ def _chunked_linear_ce_bwd(
 
         # Project gradient back to hidden dimension (C, V) @ W^T -> (C, H)
         dlogits_cast = dlogits_c.astype(h_c.dtype)
-        if transpose_weight:
+        if weight.dtype == jnp.int8:
+            from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
+
+            d_int8, d_scale = quantize_activation_int8(dlogits_cast)
+            rhs_dim = 0 if transpose_weight else 1
+            dh_acc = _dot_int8_w8a8(d_int8, weight, rhs_contract_dim=rhs_dim)
+            dh_c = (dh_acc.astype(jnp.float32) * d_scale.astype(jnp.float32)).astype(h_c.dtype)
+        elif transpose_weight:
             # weight is (V, H)
             dh_c = jax.lax.dot_general(
                 dlogits_cast,

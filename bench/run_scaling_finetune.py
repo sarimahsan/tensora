@@ -441,6 +441,9 @@ def run_scaling_experiment(
     else:
         print("\n4. Running in pure unquantized BF16 LoRA mode.")
 
+    import gc
+    gc.collect()
+
     # 5. Initialize Trainer (tracks compile counts across train, eval, and decode buckets)
     train_cfg = TrainingConfig(
         learning_rate=actual_lr,
@@ -455,6 +458,7 @@ def run_scaling_experiment(
     pre_metrics: dict[str, Any] = {}
     if not skip_eval and (eval_samples > 0 or eval_packed_batches):
         print("\n5. Running Pre-Fine-Tuning Baseline Evaluation...")
+        gc.collect()
         if eval_packed_batches:
             val_stats = trainer.evaluate(eval_packed_batches[: min(4, len(eval_packed_batches))])
             print(

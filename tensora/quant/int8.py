@@ -458,7 +458,10 @@ def calibrate_smoothquant(
         for batch in calibration_batches:
             input_ids = getattr(batch, "input_ids", batch)
             segment_ids = getattr(batch, "segment_ids", None)
-            model(input_ids, segment_ids=segment_ids)
+            if hasattr(model, "forward_hidden"):
+                model.forward_hidden(input_ids, segment_ids=segment_ids)
+            else:
+                model(input_ids, segment_ids=segment_ids)
     finally:
         for mod in quant_modules.values():
             mod._calibrating = False
@@ -468,10 +471,16 @@ def calibrate_smoothquant(
     for name, mod in quant_modules.items():
         if mod._act_max is None:
             continue
-        m_x = np.asarray(jax.device_get(mod._act_max), dtype=np.float32)
+        act_max_arr = mod._act_max
+        m_x = np.asarray(jax.device_get(act_max_arr), dtype=np.float32)
         mod._act_max = None
+        if hasattr(act_max_arr, "delete"):
+            try:
+                act_max_arr.delete()
+            except Exception:
+                pass
 
-        # Reconstruct float weight matrix
+        # Reconstruct float weight matrix on host CPU
         w_f32 = np.asarray(
             jax.device_get(mod.qweight.value), dtype=np.float32
         ) * np.asarray(jax.device_get(mod.scale.value), dtype=np.float32)
@@ -485,17 +494,38 @@ def calibrate_smoothquant(
         s = s / max(geo_mean, 1e-8)
         s = np.clip(s, 0.05, 20.0).astype(np.float32)
 
-        # Smooth weights: W_smooth = diag(s) @ W
+        # Smooth weights in host memory: W_smooth = diag(s) @ W
         w_smooth = w_f32 * s[:, None]
-        qw, sc = quantize_weight_int8(jnp.asarray(w_smooth), axis=0)
+
+        # Quantize in host CPU memory with numpy to avoid device memory churn
+        max_val = np.max(np.abs(w_smooth), axis=0, keepdims=True)
+        scale_np = np.maximum(max_val / 127.0, 1e-8)
+        qw_np = np.clip(np.round(w_smooth / scale_np), -128, 127).astype(np.int8)
+
+        # Explicitly delete old device buffers to immediately reclaim TPU HBM
+        old_qw = mod.qweight.value
+        old_sc = mod.scale.value
+        if hasattr(old_qw, "delete"):
+            try:
+                old_qw.delete()
+            except Exception:
+                pass
+        if hasattr(old_sc, "delete"):
+            try:
+                old_sc.delete()
+            except Exception:
+                pass
 
         mod.smooth_scale = nnx.Param(jnp.asarray(s, dtype=mod.compute_dtype))
-        mod.qweight.value = qw
-        mod.scale.value = sc
+        mod.qweight.value = jnp.asarray(qw_np)
+        mod.scale.value = jnp.asarray(scale_np, dtype=mod.compute_dtype)
 
         ratio_before = float(np.max(m_x) / np.median(m_x))
         ratio_after = float(np.max(m_x / s) / np.median(m_x / s))
         stats[name] = ratio_before / max(ratio_after, 1e-6)
+
+    import gc
+    gc.collect()
 
     return stats
 
