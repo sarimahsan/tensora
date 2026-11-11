@@ -374,21 +374,21 @@ def verify_peft_roundtrip(
 
     try:
         if verify_layers < cfg.num_hidden_layers:
-            from tensora.model.rope import build_segment_position_ids, precompute_rope_freqs
+            from tensora.model.rope import compute_inv_freq, compute_rope_cos_sin
 
             h = model.embed_tokens(jax_in).astype(model.dtype)
-            pos_ids = build_segment_position_ids(None, seq_len=jax_in.shape[1], batch_size=jax_in.shape[0])
-            cos, sin = precompute_rope_freqs(
-                cfg.effective_head_dim,
-                jax_in.shape[1],
-                theta=cfg.rope_theta,
-                rope_scaling=cfg.rope_scaling,
-                dtype=model.dtype,
+            pos_ids = jnp.broadcast_to(
+                jnp.arange(jax_in.shape[1], dtype=jnp.int32)[None, :],
+                (jax_in.shape[0], jax_in.shape[1]),
             )
-            cos_b = jnp.take(cos, pos_ids, axis=0)
-            sin_b = jnp.take(sin, pos_ids, axis=0)
+            inv_freq = compute_inv_freq(
+                head_dim=cfg.effective_head_dim,
+                rope_theta=cfg.rope_theta,
+                rope_scaling=cfg.rope_scaling,
+            )
+            cos, sin = compute_rope_cos_sin(pos_ids, inv_freq, dtype=model.dtype)
             for l_idx in range(verify_layers):
-                h, _ = model.layers[l_idx](h, cos_b, sin_b)
+                h, _ = model.layers[l_idx](h, cos=cos, sin=sin)
             h = model.norm(h)
             jax_ref_logits = np.asarray(model._compute_logits(h).astype(jnp.float32))
         else:
@@ -500,6 +500,8 @@ def verify_peft_roundtrip(
         except ImportError:
             # If the `peft` package is not installed on the Colab VM, load the exported
             # `adapter_config.json` and `adapter_model.safetensors` directly into `pt_base_model` on CPU.
+            from safetensors.numpy import load_file
+
             with open(adapter_path / "adapter_config.json", "r", encoding="utf-8") as f:
                 acfg = json.load(f)
             scaling = float(acfg["lora_alpha"]) / float(acfg["r"])
