@@ -272,8 +272,12 @@ def estimate_plan(
     embed_params = vocab * h
     lm_head_params = 0 if cfg.tie_word_embeddings else (h * vocab)
     norm_params = (2 * n_layers + 1) * h
-    bias_params_per_layer = ((q_dim + 2 * kv_dim) if cfg.qkv_bias else 0) + (h if cfg.o_bias else 0)
-    non_linear_bf16_params = embed_params + lm_head_params + norm_params + n_layers * bias_params_per_layer
+    bias_params_per_layer = (
+        ((q_dim + 2 * kv_dim) if cfg.qkv_bias else 0)
+        + (h if cfg.o_bias else 0)
+        + ((2 * inter + h) if cfg.mlp_bias else 0)
+    )
+    non_linear_bf16_params = embed_params + norm_params + n_layers * bias_params_per_layer
 
     proj_shapes: dict[str, tuple[int, int]] = {
         "q_proj": (h, q_dim),
@@ -286,20 +290,29 @@ def estimate_plan(
     }
     linear_params_per_layer = sum(in_f * out_f for in_f, out_f in proj_shapes.values())
     total_linear_params = n_layers * linear_params_per_layer
-    total_base_params = non_linear_bf16_params + total_linear_params
+    total_base_params = non_linear_bf16_params + total_linear_params + lm_head_params
 
     # 2. Base weight memory (MB)
+    # Note: loader.py quantizes untied lm_head in INT8 mode, while leaving it BF16 otherwise.
     prec = precision.lower()
     bf16_non_linear_mb = (non_linear_bf16_params * 2.0) / (1024.0**2)
     if prec == "int8":
         # 1 byte per weight + 2 bytes per output channel scale (+ 2 bytes per input channel if SmoothQuant W8A8)
         scales_per_layer = sum(out_f + (in_f if act_quant else 0) for in_f, out_f in proj_shapes.values())
-        linear_mb = (total_linear_params * 1.0 + n_layers * scales_per_layer * 2.0) / (1024.0**2)
+        lm_head_scales = vocab if not cfg.tie_word_embeddings else 0
+        linear_mb = (
+            (total_linear_params + lm_head_params) * 1.0
+            + (n_layers * scales_per_layer + lm_head_scales) * 2.0
+        ) / (1024.0**2)
     elif prec == "int4":
-        # 0.5 bytes per weight + 2 bytes per 64-element group scale
-        linear_mb = (total_linear_params * 0.5 + (total_linear_params / 64.0) * 2.0) / (1024.0**2)
+        # 0.5 bytes per weight + 2 bytes per 64-element group scale (lm_head remains BF16)
+        linear_mb = (
+            total_linear_params * 0.5
+            + (total_linear_params / 64.0) * 2.0
+            + lm_head_params * 2.0
+        ) / (1024.0**2)
     else:
-        linear_mb = (total_linear_params * 2.0) / (1024.0**2)
+        linear_mb = ((total_linear_params + lm_head_params) * 2.0) / (1024.0**2)
 
     base_weights_mb = bf16_non_linear_mb + linear_mb
     unquantized_bf16_mb = (total_base_params * 2.0) / (1024.0**2)
@@ -370,6 +383,11 @@ def estimate_plan(
 
     # 6. Checks & advisories
     advisories: list[str] = []
+    if chip_gen == "other" and chip_hbm_gb is None:
+        advisories.append(
+            f"Unrecognized device_kind '{device_kind}'; estimating against reference TPU v5e (16.0 GB) budget. "
+            "Pass `--device-kind` or `--chip-hbm-gb` for an exact target."
+        )
     if n_kv % fsdp_shards != 0 and fsdp_shards > n_kv:
         advisories.append(
             f"num_key_value_heads ({n_kv}) is smaller than FSDP shard count ({fsdp_shards}); "

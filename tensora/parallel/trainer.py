@@ -15,8 +15,7 @@ from tensora.data.packer import PackedBatch
 from tensora.lora.layer import LoRAParam
 from tensora.model.decoder import CausalLM
 from tensora.parallel.sharding import shard_model_params, shard_packed_batch
-from tensora.train.loss import compute_masked_cross_entropy
-from tensora.train.trainer import TrainingConfig, create_optimizer
+from tensora.train.trainer import TrainingConfig, compute_loss, create_optimizer
 
 
 class ParallelTrainer:
@@ -51,14 +50,12 @@ class ParallelTrainer:
         self.tokens_per_step: list[int] = []
 
         # 4. Pure JIT-compiled train step
-        def _loss_wrapper(m: CausalLM, b: PackedBatch) -> jax.Array:
-            logits, _ = m(input_ids=b.input_ids, segment_ids=b.segment_ids)
-            return compute_masked_cross_entropy(logits, b.labels, b.loss_mask)
-
         @nnx.jit
         def _step(m: CausalLM, opt: nnx.Optimizer, b: PackedBatch) -> jax.Array:
+            # Python body inside @nnx.jit only executes when JAX traces/compiles a new signature
+            self.compile_count += 1
             diff_state = nnx.DiffState(0, LoRAParam)
-            grad_fn = nnx.value_and_grad(_loss_wrapper, argnums=diff_state)
+            grad_fn = nnx.value_and_grad(compute_loss, argnums=diff_state)
             loss, grads = grad_fn(m, b)
             try:
                 opt.update(m, grads)
@@ -84,13 +81,6 @@ class ParallelTrainer:
 
         step_duration = t1 - t0
         self.step_times.append(step_duration)
-
-        if self.step_count == 0:
-            self.compile_count += 1
-        elif step_duration > 3.0 * (self.step_times[1] if len(self.step_times) > 1 else 1.0):
-            # An unusually long step indicates recompilation
-            self.compile_count += 1
-
         self.step_count += 1
         return loss
 

@@ -107,14 +107,14 @@ def tokenize_pairs(
     pairs: list[tuple[str, str]],
     tokenizer: Any,
     *,
-    eos_token: str = "<|im_end|>",
+    eos_token: str | None = None,
 ) -> list[TokenizedExample]:
     """Tokenize a list of (prompt_text, completion_text) string pairs.
 
-    Appends the EOS token to completion so the model learns when to finish.
+    Appends the tokenizer's EOS token to completion so the model learns when to finish.
     """
     tokenized: list[TokenizedExample] = []
-    eos_suffix = eos_token if eos_token else getattr(tokenizer, "eos_token", "")
+    eos_suffix = eos_token if eos_token is not None else (getattr(tokenizer, "eos_token", None) or "")
 
     for prompt, completion in pairs:
         full_completion = completion + eos_suffix

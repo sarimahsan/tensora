@@ -56,7 +56,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    from bench.run_scaling_finetune import run_scaling_experiment
+    from tensora.train.runner import run_scaling_experiment
 
     cfg_overrides: dict[str, Any] = {}
     if args.config:
@@ -103,7 +103,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     import jax.numpy as jnp
     from transformers import AutoTokenizer
 
-    from bench.run_scaling_finetune import evaluate_generation
+    from tensora.eval.generation import evaluate_generation
     from tensora.data.dataset import load_finetune_dataset, tokenize_pairs
     from tensora.data.packer import create_packed_batches
     from tensora.lora.export import load_peft_adapter
