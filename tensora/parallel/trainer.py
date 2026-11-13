@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from flax import nnx
 import jax
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import jax.numpy as jnp
 import optax
 
@@ -36,12 +36,17 @@ class ParallelTrainer:
         self.strategy = strategy
         self.data_axis = data_axis
 
-        # 1. Shard model parameters on the mesh
+        # 1. Shard model parameters & optimizer state on the mesh
         with self.mesh:
             shard_model_params(self.model, self.mesh, strategy=strategy, axis_name=data_axis)
-
-        # 2. Create optimizer tracking only trainable LoRA parameters
-        self.optimizer, self.schedule = create_optimizer(model, self.config)
+            self.optimizer, self.schedule = create_optimizer(model, self.config)
+            replicated = NamedSharding(self.mesh, P())
+            opt_state = nnx.state(self.optimizer)
+            opt_state = jax.tree_util.tree_map(
+                lambda x: jax.device_put(x, replicated) if isinstance(x, jax.Array) else x,
+                opt_state,
+            )
+            nnx.update(self.optimizer, opt_state)
 
         # 3. Accounting metrics
         self.step_count = 0

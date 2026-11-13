@@ -57,7 +57,7 @@ def compute_masked_cross_entropy(
     return jnp.sum(masked_loss) / total_tokens
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(5, 6))
+@partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7))
 def _chunked_linear_ce_core(
     flat_hidden: jax.Array,
     weight: jax.Array,
@@ -66,10 +66,11 @@ def _chunked_linear_ce_core(
     flat_mask: jax.Array,
     chunk_size: int,
     transpose_weight: bool,
+    use_w8a8: bool = False,
 ) -> jax.Array:
     """Fused chunked linear projection + cross-entropy without materializing (B*S, V) logits."""
     loss, _ = _chunked_linear_ce_fwd_impl(
-        flat_hidden, weight, scale, flat_labels, flat_mask, chunk_size, transpose_weight
+        flat_hidden, weight, scale, flat_labels, flat_mask, chunk_size, transpose_weight, use_w8a8
     )
     return loss
 
@@ -79,15 +80,21 @@ def _project_chunk_logits(
     weight: jax.Array,
     scale: jax.Array,
     transpose_weight: bool,
+    use_w8a8: bool = False,
 ) -> jax.Array:
     """Compute float32 vocab logits for a single token chunk of shape (C, H) -> (C, V)."""
     if weight.dtype == jnp.int8:
-        from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
-
-        h_int8, h_scale = quantize_activation_int8(h_chunk)
         rhs_dim = 1 if transpose_weight else 0
-        acc_i32 = _dot_int8_w8a8(h_int8, weight, rhs_contract_dim=rhs_dim)
-        raw = acc_i32.astype(jnp.float32) * h_scale.astype(jnp.float32)
+        if use_w8a8:
+            from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
+
+            h_int8, h_scale = quantize_activation_int8(h_chunk)
+            acc_i32 = _dot_int8_w8a8(h_int8, weight, rhs_contract_dim=rhs_dim)
+            raw = acc_i32.astype(jnp.float32) * h_scale.astype(jnp.float32)
+        else:
+            from tensora.quant.int8 import _dot_int8
+
+            raw = _dot_int8(h_chunk, weight, rhs_contract_dim=rhs_dim, dtype=jnp.float32)
     elif transpose_weight:
         # Tied embedding weight has shape (V, H)
         raw = jax.lax.dot_general(
@@ -115,6 +122,7 @@ def _chunked_linear_ce_fwd_impl(
     flat_mask: jax.Array,
     chunk_size: int,
     transpose_weight: bool,
+    use_w8a8: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     num_tokens, hidden_dim = flat_hidden.shape
     num_chunks = num_tokens // chunk_size
@@ -128,7 +136,7 @@ def _chunked_linear_ce_fwd_impl(
         chunk_inputs: tuple[jax.Array, jax.Array, jax.Array],
     ) -> tuple[jax.Array, None]:
         h_c, y_c, m_c = chunk_inputs
-        logits_c = _project_chunk_logits(h_c, weight, scale, transpose_weight)
+        logits_c = _project_chunk_logits(h_c, weight, scale, transpose_weight, use_w8a8)
         safe_y = jnp.where(m_c > 0.0, y_c, 0)
         lse_c = jax.nn.logsumexp(logits_c, axis=-1)
         target_logits = jnp.take_along_axis(logits_c, safe_y[:, None], axis=-1).squeeze(-1)
@@ -152,9 +160,10 @@ def _chunked_linear_ce_fwd(
     flat_mask: jax.Array,
     chunk_size: int,
     transpose_weight: bool,
+    use_w8a8: bool = False,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
     loss, total_tokens = _chunked_linear_ce_fwd_impl(
-        flat_hidden, weight, scale, flat_labels, flat_mask, chunk_size, transpose_weight
+        flat_hidden, weight, scale, flat_labels, flat_mask, chunk_size, transpose_weight, use_w8a8
     )
     return loss, (flat_hidden, weight, scale, flat_labels, flat_mask, total_tokens)
 
@@ -162,6 +171,7 @@ def _chunked_linear_ce_fwd(
 def _chunked_linear_ce_bwd(
     chunk_size: int,
     transpose_weight: bool,
+    use_w8a8: bool,
     res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
     g: jax.Array,
 ) -> tuple[jax.Array, None, None, None, None]:
@@ -181,7 +191,7 @@ def _chunked_linear_ce_bwd(
         chunk_inputs: tuple[jax.Array, jax.Array, jax.Array],
     ) -> tuple[None, jax.Array]:
         h_c, y_c, m_c = chunk_inputs
-        logits_c = _project_chunk_logits(h_c, weight, scale, transpose_weight)
+        logits_c = _project_chunk_logits(h_c, weight, scale, transpose_weight, use_w8a8)
         probs_c = jax.nn.softmax(logits_c, axis=-1)
 
         safe_y = jnp.where(m_c > 0.0, y_c, 0)
@@ -191,12 +201,17 @@ def _chunked_linear_ce_bwd(
         # Project gradient back to hidden dimension (C, V) @ W^T -> (C, H)
         dlogits_cast = dlogits_c.astype(h_c.dtype)
         if weight.dtype == jnp.int8:
-            from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
-
-            d_int8, d_scale = quantize_activation_int8(dlogits_cast)
             rhs_dim = 0 if transpose_weight else 1
-            dh_acc = _dot_int8_w8a8(d_int8, weight, rhs_contract_dim=rhs_dim)
-            dh_c = (dh_acc.astype(jnp.float32) * d_scale.astype(jnp.float32)).astype(h_c.dtype)
+            if use_w8a8:
+                from tensora.quant.int8 import _dot_int8_w8a8, quantize_activation_int8
+
+                d_int8, d_scale = quantize_activation_int8(dlogits_cast)
+                dh_acc = _dot_int8_w8a8(d_int8, weight, rhs_contract_dim=rhs_dim)
+                dh_c = (dh_acc.astype(jnp.float32) * d_scale.astype(jnp.float32)).astype(h_c.dtype)
+            else:
+                from tensora.quant.int8 import _dot_int8
+
+                dh_c = _dot_int8(dlogits_cast, weight, rhs_contract_dim=rhs_dim, dtype=h_c.dtype)
         elif transpose_weight:
             # weight is (V, H)
             dh_c = jax.lax.dot_general(
@@ -275,6 +290,7 @@ def compute_chunked_cross_entropy(
         logits = model.lm_head(hidden_states)
         return compute_masked_cross_entropy(logits, labels, loss_mask)
 
+    use_w8a8 = bool(getattr(getattr(model, "lm_head", None), "act_quant", False))
     return _chunked_linear_ce_core(
         flat_hidden,
         weight,
@@ -283,6 +299,7 @@ def compute_chunked_cross_entropy(
         flat_mask,
         eff_chunk,
         transpose_weight,
+        use_w8a8,
     )
 
 
