@@ -343,7 +343,7 @@ class Trainer:
 
     def train_step(self, batch: PackedBatch | Sequence[PackedBatch]) -> float:
         """Run a single optimizer step on a packed batch (or `grad_accum_steps` microbatches)."""
-        if isinstance(batch, (list, tuple)):
+        if isinstance(batch, (list, tuple)) and not isinstance(batch, PackedBatch):
             return self.train_accum_step(batch)
         if self.grad_accum_steps > 1:
             return self.train_accum_step([batch])
