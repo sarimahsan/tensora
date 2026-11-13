@@ -195,8 +195,12 @@ class LoRALinear(nnx.Module):
             _update_base_weight(self.base_linear, w_res)
             a_init = a_init_f32.astype(adapter_dtype)
             b_init = b_init_f32.astype(adapter_dtype)
-            self.pissa_a_init: FrozenAdapterState | None = FrozenAdapterState(a_init)
-            self.pissa_b_init: FrozenAdapterState | None = FrozenAdapterState(b_init)
+            self.pissa_a_init: FrozenAdapterState | None = FrozenAdapterState(
+                jnp.array(a_init, copy=True)
+            )
+            self.pissa_b_init: FrozenAdapterState | None = FrozenAdapterState(
+                jnp.array(b_init, copy=True)
+            )
         else:
             a_std = 1.0 / math.sqrt(self.r)
             key_a = rngs.params()
