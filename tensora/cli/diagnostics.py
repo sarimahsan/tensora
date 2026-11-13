@@ -271,7 +271,8 @@ def estimate_plan(
 
     embed_params = vocab * h
     lm_head_params = 0 if cfg.tie_word_embeddings else (h * vocab)
-    norm_params = (2 * n_layers + 1) * h
+    qk_norm_params = (2 * n_layers * head_dim) if getattr(cfg, "qk_norm", False) else 0
+    norm_params = (2 * n_layers + 1) * h + qk_norm_params
     bias_params_per_layer = (
         ((q_dim + 2 * kv_dim) if cfg.qkv_bias else 0)
         + (h if cfg.o_bias else 0)

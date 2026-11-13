@@ -185,6 +185,7 @@ class Trainer:
         self._graphdef, lora_state, _ = nnx.split(self.model, LoRAParam, ...)
         graphdef = self._graphdef
         self.opt_state = self.tx.init(lora_state)
+        self.grad_accum_steps = max(1, int(self.config.grad_accum_steps))
         self.step_count = 0
         self.compile_count = 0
         self.eval_compile_count = 0
@@ -215,6 +216,49 @@ class Trainer:
             return loss, new_lora_params, new_opt_state
 
         self._jitted_step = _train_step
+
+        accum_k = float(self.grad_accum_steps)
+
+        @partial(jax.jit, donate_argnums=(0, 2))
+        def _train_accum_step(
+            lora_params: nnx.State,
+            frozen_state: nnx.State,
+            opt_state: Any,
+            stacked_batch: PackedBatch,
+        ) -> tuple[jax.Array, nnx.State, Any]:
+            # Sequential scan over K microbatches keeps activation HBM == single-microbatch peak
+            self.compile_count += 1
+
+            def _micro_loss(ls: nnx.State, mb: PackedBatch) -> jax.Array:
+                model_view = nnx.merge(graphdef, ls, frozen_state)
+                return compute_loss(model_view, mb, use_chunked_loss=True)
+
+            micro_val_grad = jax.value_and_grad(_micro_loss)
+            init_loss = jnp.asarray(0.0, dtype=jnp.float32)
+            init_grads = jax.tree_util.tree_map(jnp.zeros_like, lora_params)
+
+            def _scan_body(
+                carry: tuple[jax.Array, nnx.State],
+                mb: PackedBatch,
+            ) -> tuple[tuple[jax.Array, nnx.State], None]:
+                acc_loss, acc_grads = carry
+                m_loss, m_grads = micro_val_grad(lora_params, mb)
+                new_loss = acc_loss + m_loss.astype(jnp.float32)
+                new_grads = jax.tree_util.tree_map(lambda a, b: a + b, acc_grads, m_grads)
+                return (new_loss, new_grads), None
+
+            (total_loss, total_grads), _ = jax.lax.scan(
+                _scan_body,
+                (init_loss, init_grads),
+                stacked_batch,
+            )
+            avg_loss = total_loss / accum_k
+            avg_grads = jax.tree_util.tree_map(lambda g: g / accum_k, total_grads)
+            updates, new_opt_state = self.tx.update(avg_grads, opt_state, lora_params)
+            new_lora_params = optax.apply_updates(lora_params, updates)
+            return avg_loss, new_lora_params, new_opt_state
+
+        self._jitted_accum_step = _train_accum_step
 
         @jax.jit
         def _eval_step(
@@ -277,12 +321,12 @@ class Trainer:
         ppl = float(math.exp(min(avg_loss, 50.0)))
         return {"val_loss": avg_loss, "perplexity": ppl}
 
-    def train_step(self, batch: PackedBatch) -> float:
-        """Run a single training step on a packed batch, recording compile and step times."""
+    def _run_jitted_update(self, step_fn: Callable[..., Any], batch_arg: Any) -> float:
+        """Execute a JIT-compiled update function, synchronize timing, and apply new LoRA state."""
         _, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
         t0 = time.perf_counter()
-        loss_val, new_lora_state, self.opt_state = self._jitted_step(
-            lora_state, frozen_state, self.opt_state, batch
+        loss_val, new_lora_state, self.opt_state = step_fn(
+            lora_state, frozen_state, self.opt_state, batch_arg
         )
         # Block until computation is finished to measure accurate device timing
         loss = float(jax.device_get(loss_val))
@@ -291,13 +335,34 @@ class Trainer:
 
         step_duration = t1 - t0
         self.step_times.append(step_duration)
-
         if self.step_count == 0:
             # First step includes XLA graph compilation overhead
             self.total_compile_time = step_duration
-
         self.step_count += 1
         return loss
+
+    def train_step(self, batch: PackedBatch | Sequence[PackedBatch]) -> float:
+        """Run a single optimizer step on a packed batch (or `grad_accum_steps` microbatches)."""
+        if isinstance(batch, (list, tuple)):
+            return self.train_accum_step(batch)
+        if self.grad_accum_steps > 1:
+            return self.train_accum_step([batch])
+        return self._run_jitted_update(self._jitted_step, batch)
+
+    def train_accum_step(self, microbatches: Sequence[PackedBatch]) -> float:
+        """Run a gradient-accumulated optimizer step across `grad_accum_steps` microbatches via lax.scan."""
+        if len(microbatches) != self.grad_accum_steps:
+            raise ValueError(
+                f"Expected {self.grad_accum_steps} microbatches for grad_accum_steps, "
+                f"got {len(microbatches)}"
+            )
+        if self.grad_accum_steps == 1:
+            return self.train_step(microbatches[0])
+
+        stacked_batch = jax.tree_util.tree_map(
+            lambda *xs: jnp.stack(xs, axis=0), *microbatches
+        )
+        return self._run_jitted_update(self._jitted_accum_step, stacked_batch)
 
     def verify_compile_contract(self, *, strict: bool = True) -> dict[str, Any]:
         """Check and optionally assert the compile-once contract across train, eval, and decode buckets.

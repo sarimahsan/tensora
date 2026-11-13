@@ -27,6 +27,7 @@ from tensora.runtime import (
     disable_torch_tpu,
     init_devices,
 )
+from tensora.train.checkpoint import load_trainer_checkpoint, save_trainer_checkpoint
 from tensora.train.trainer import DEFAULT_DECODE_BUCKETS, Trainer, TrainingConfig
 
 
@@ -37,6 +38,7 @@ def run_scaling_experiment(
     num_steps: int = 50,
     dataset_samples: int = 300,
     seq_len: int = 512,
+    grad_accum_steps: int = 1,
     learning_rate: float | None = None,
     lora_r: int = 16,
     lora_alpha: float = 32.0,
@@ -58,6 +60,8 @@ def run_scaling_experiment(
     export_dir: str = "saved_adapters/tensora_adapter",
     merge_export: bool = False,
     verify_export: bool = False,
+    save_ckpt_dir: str | None = None,
+    resume_from: str | None = None,
 ) -> None:
     """Execute end-to-end scaling fine-tuning run on TPU with enforced compile-once contract."""
     disable_torch_tpu()
@@ -111,7 +115,7 @@ def run_scaling_experiment(
     print(f"Precision Mode : {' + '.join(mode_tags)}")
     print(f"Hardware       : {len(devices)} device(s) - {device_kind}")
     print(f"Cache Dir      : {cache_info['cache_dir']} (persistent={cache_info['persistent_across_vms']})")
-    print(f"Sequence Length: {seq_len} tokens")
+    print(f"Sequence Length: {seq_len} tokens (grad_accum={max(1, int(grad_accum_steps))})")
     print(f"Total Steps    : {num_steps}")
     print("=" * 70)
 
@@ -248,14 +252,28 @@ def run_scaling_experiment(
     gc.collect()
 
     # 5. Initialize Trainer (tracks compile counts across train, eval, and decode buckets)
+    eff_grad_accum = max(1, int(grad_accum_steps))
+    total_opt_steps = num_steps
+    if resume_from:
+        import json as _json
+
+        meta_path = Path(resume_from) / "tensora_metadata.json"
+        if meta_path.is_file():
+            with open(meta_path, "r", encoding="utf-8") as _f:
+                total_opt_steps += int(_json.load(_f).get("step", 0))
+
     train_cfg = TrainingConfig(
         learning_rate=actual_lr,
-        warmup_steps=max(2, int(num_steps * 0.1)),
-        total_steps=num_steps,
+        warmup_steps=max(2, int(total_opt_steps * 0.1)),
+        total_steps=total_opt_steps,
         weight_decay=0.01,
+        grad_accum_steps=eff_grad_accum,
         lora_plus_ratio=lora_plus_ratio,
     )
     trainer = Trainer(model, train_cfg, decode_buckets=DEFAULT_DECODE_BUCKETS)
+    if resume_from:
+        _, resumed_step = load_trainer_checkpoint(trainer, resume_from)
+        print(f"\n[Checkpoint] Resumed LoRA + Optax state from {resume_from} at step {resumed_step}.")
 
     # 6. Pre-Fine-Tuning Evaluation (Validation Loss + Perplexity + Bucketed Generation)
     pre_metrics: dict[str, Any] = {}
@@ -282,35 +300,51 @@ def run_scaling_experiment(
 
     # 7. Fine-Tuning Loop
     print(
-        f"\n6. Starting Live Training on Cloud TPU ({num_steps} steps, LR: {actual_lr:.2e})...\n"
+        f"\n6. Starting Live Training on Cloud TPU ({num_steps} steps, grad_accum={eff_grad_accum}, LR: {actual_lr:.2e})...\n"
         f"   [Note] Step 1 includes XLA compilation (cached in {cache_info['cache_dir']})."
     )
     step_times = []
     losses = []
     tokens_processed = 0
+    step_tokens = seq_len * eff_grad_accum
+    start_step = trainer.step_count
+    batch_cursor = start_step * eff_grad_accum
 
-    for step in range(1, num_steps + 1):
-        batch = packed_batches[(step - 1) % len(packed_batches)]
-        t_step = time.perf_counter()
-        loss = trainer.train_step(batch)
-        step_dur = time.perf_counter() - t_step
+    for rel_step in range(1, num_steps + 1):
+        step = start_step + rel_step
+        if eff_grad_accum <= 1:
+            batch = packed_batches[batch_cursor % len(packed_batches)]
+            batch_cursor += 1
+            t_step = time.perf_counter()
+            loss = trainer.train_step(batch)
+            step_dur = time.perf_counter() - t_step
+            tokens_processed += int(jnp.sum(batch.loss_mask))
+        else:
+            microbatches = [
+                packed_batches[(batch_cursor + m) % len(packed_batches)]
+                for m in range(eff_grad_accum)
+            ]
+            batch_cursor += eff_grad_accum
+            t_step = time.perf_counter()
+            loss = trainer.train_accum_step(microbatches)
+            step_dur = time.perf_counter() - t_step
+            tokens_processed += sum(int(jnp.sum(mb.loss_mask)) for mb in microbatches)
 
         step_times.append(step_dur)
         losses.append(loss)
-        tokens_processed += int(jnp.sum(batch.loss_mask))
 
-        if step == 1 or step % max(1, num_steps // 10) == 0 or step == num_steps:
+        if rel_step == 1 or rel_step % max(1, num_steps // 10) == 0 or rel_step == num_steps:
             m = trainer.get_metrics()
-            tok_s = seq_len / step_dur if step > 1 else 0.0
+            tok_s = step_tokens / step_dur if rel_step > 1 else 0.0
             print(
-                f"Step {step:3d}/{num_steps} | Loss: {loss:.4f} | "
+                f"Step {step:3d}/{total_opt_steps} | Loss: {loss:.4f} | "
                 f"Steady Step: {step_dur*1000:.1f}ms ({tok_s:.1f} tok/s) | "
                 f"LR: {m['current_learning_rate']:.2e}"
             )
 
     steady_times = step_times[1:] if len(step_times) > 1 else step_times
     avg_steady_ms = (sum(steady_times) / len(steady_times)) * 1000.0
-    avg_tok_s = seq_len / (avg_steady_ms / 1000.0)
+    avg_tok_s = step_tokens / (avg_steady_ms / 1000.0)
     total_wall_time_s = time.perf_counter() - t_run_start
 
     # 8. Post-Fine-Tuning Evaluation
@@ -346,7 +380,7 @@ def run_scaling_experiment(
         cfg=model.config,
         tokens_per_sec_per_chip=avg_tok_s,
         total_wall_time_s=total_wall_time_s,
-        total_tokens_processed=num_steps * seq_len,
+        total_tokens_processed=num_steps * step_tokens,
         num_chips=len(devices),
         device_kind=device_kind,
         precision=precision,
@@ -403,6 +437,14 @@ def run_scaling_experiment(
         merge=merge_export,
         verify=verify_export,
     )
+    if save_ckpt_dir:
+        ckpt_path = save_trainer_checkpoint(
+            trainer,
+            lora_cfg,
+            save_ckpt_dir,
+            base_model_name_or_path=model_id,
+        )
+        print(f"Resumable checkpoint (LoRA + Optax state) saved to {ckpt_path}.")
     print("Adapter export complete!")
 
 

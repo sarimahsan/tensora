@@ -30,6 +30,7 @@ class ModelConfig:
     qkv_bias: bool = False
     o_bias: bool = False
     mlp_bias: bool = False
+    qk_norm: bool = False
     rope_scaling: dict[str, Any] | None = field(default=None)
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = None
@@ -64,6 +65,8 @@ class ModelConfig:
 
         o_bias = bool(data.get("o_bias", data.get("attention_bias", False)))
         mlp_bias = bool(data.get("mlp_bias", False))
+        # Qwen3 applies per-head RMSNorm to Q and K projections before RoPE
+        qk_norm = bool(data.get("qk_norm", model_type == "qwen3"))
 
         hidden_size = int(data["hidden_size"])
         num_attention_heads = int(data["num_attention_heads"])
@@ -88,6 +91,7 @@ class ModelConfig:
             qkv_bias=qkv_bias,
             o_bias=o_bias,
             mlp_bias=mlp_bias,
+            qk_norm=qk_norm,
             rope_scaling=data.get("rope_scaling"),
             bos_token_id=data.get("bos_token_id"),
             eos_token_id=data.get("eos_token_id"),

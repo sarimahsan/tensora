@@ -94,6 +94,20 @@ def load_hf_state_dict(
                 if has_bias and bias_val is not None:
                     proj_mod.bias.value = bias_val
 
+        # Optional Qwen3 per-head QK RMSNorm
+        for norm_name in ("q_norm", "k_norm"):
+            norm_key = f"{prefix}.self_attn.{norm_name}.weight"
+            norm_mod = getattr(layer.self_attn, norm_name, None)
+            if cfg.qk_norm or norm_key in state_dict:
+                if norm_mod is None:
+                    from tensora.model.norm import RMSNorm
+
+                    norm_mod = RMSNorm(
+                        cfg.effective_head_dim, eps=cfg.rms_norm_eps, param_dtype=target_dtype
+                    )
+                    setattr(layer.self_attn, norm_name, norm_mod)
+                norm_mod.weight.value = _get(norm_key)
+
         # SwiGLU MLP projections
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             raw_w = _get_raw(f"{prefix}.mlp.{mlp_name}.weight")
@@ -233,6 +247,13 @@ def export_hf_state_dict(
             if has_bias and b_eff is not None:
                 state_dict[f"{prefix}.self_attn.{proj_name}.bias"] = _cast_export_array(
                     b_eff, export_dtype
+                )
+
+        for norm_name in ("q_norm", "k_norm"):
+            norm_mod = getattr(layer.self_attn, norm_name, None)
+            if norm_mod is not None:
+                state_dict[f"{prefix}.self_attn.{norm_name}.weight"] = _cast_export_array(
+                    norm_mod.weight.value, export_dtype
                 )
 
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):

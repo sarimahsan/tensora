@@ -11,6 +11,7 @@ import jax.numpy as jnp
 
 from tensora.model.config import ModelConfig
 from tensora.model.flash_attention import flash_gqa_attention
+from tensora.model.norm import RMSNorm
 from tensora.model.rope import apply_rotary_pos_emb
 
 
@@ -131,6 +132,16 @@ class GroupedQueryAttention(nnx.Module):
             kernel_init=kernel_init,
             rngs=rngs,
         )
+        if config.qk_norm:
+            self.q_norm: RMSNorm | None = RMSNorm(
+                self.head_dim, eps=config.rms_norm_eps, param_dtype=param_dtype
+            )
+            self.k_norm: RMSNorm | None = RMSNorm(
+                self.head_dim, eps=config.rms_norm_eps, param_dtype=param_dtype
+            )
+        else:
+            self.q_norm = None
+            self.k_norm = None
 
     def __call__(
         self,
@@ -165,6 +176,11 @@ class GroupedQueryAttention(nnx.Module):
         v = self.v_proj(hidden_states).reshape(
             batch_size, q_len, self.num_kv_heads, self.head_dim
         )
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
 
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 

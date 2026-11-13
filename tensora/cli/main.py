@@ -74,6 +74,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         num_steps=_pick("steps", args.steps, 30),
         dataset_samples=_pick("samples", args.samples, 200),
         seq_len=_pick("seq_len", args.seq_len, 512),
+        grad_accum_steps=_pick("grad_accum_steps", args.grad_accum_steps, 1),
         learning_rate=_pick("lr", args.lr, None),
         lora_r=_pick("lora_r", args.lora_r, 16),
         lora_alpha=_pick("lora_alpha", args.lora_alpha, 32.0),
@@ -95,6 +96,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
         export_dir=_pick("export_dir", args.export_dir, "saved_adapters/tensora_adapter"),
         merge_export=_pick("merge", args.merge, False),
         verify_export=_pick("verify", args.verify, False),
+        save_ckpt_dir=_pick("save_ckpt_dir", args.save_ckpt_dir, None),
+        resume_from=_pick("resume_from", args.resume_from, None),
     )
     return 0
 
@@ -233,6 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--steps", type=int, default=30)
     p_train.add_argument("--samples", type=int, default=200)
     p_train.add_argument("--seq-len", "--seq_len", dest="seq_len", type=int, default=512)
+    p_train.add_argument("--grad-accum-steps", "--grad_accum_steps", dest="grad_accum_steps", type=int, default=1, help="Number of microbatches per optimizer step via lax.scan.")
     p_train.add_argument("--lr", type=float, default=None)
     p_train.add_argument("--lora-r", "--lora_r", dest="lora_r", type=int, default=16)
     p_train.add_argument("--lora-alpha", "--lora_alpha", dest="lora_alpha", type=float, default=32.0)
@@ -249,6 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--skip-eval", "--skip_eval", dest="skip_eval", action="store_true")
     p_train.add_argument("--cache-dir", "--cache_dir", dest="cache_dir", default=None)
     p_train.add_argument("--export-dir", "--export_dir", dest="export_dir", default="saved_adapters/tensora_adapter")
+    p_train.add_argument("--save-ckpt-dir", "--save_ckpt_dir", dest="save_ckpt_dir", default=None, help="Directory to save resumable LoRA + Optax checkpoint.")
+    p_train.add_argument("--resume-from", "--resume_from", dest="resume_from", default=None, help="Checkpoint step directory to resume LoRA + Optax state from.")
     p_train.add_argument("--merge", action="store_true", help="Also export merged BF16 model.safetensors.")
     p_train.add_argument("--verify", action="store_true", help="Verify exported adapter via HF PEFT CPU round-trip.")
     p_train.add_argument("--gradient-checkpointing", "--gradient_checkpointing", dest="gradient_checkpointing", action="store_true", default=None)
