@@ -182,7 +182,8 @@ class Trainer:
         self.model = model
         self.config = config or TrainingConfig()
         self.tx, self.schedule = create_optax_transform(model, self.config)
-        _, lora_state, _ = nnx.split(self.model, LoRAParam, ...)
+        self._graphdef, lora_state, _ = nnx.split(self.model, LoRAParam, ...)
+        graphdef = self._graphdef
         self.opt_state = self.tx.init(lora_state)
         self.step_count = 0
         self.compile_count = 0
@@ -194,9 +195,8 @@ class Trainer:
 
         # Split frozen base weights from trainable LoRA params so XLA never copies or returns
         # the multi-GB frozen state across JIT boundaries (critical for 7B+ on 16GB TPU v5e).
-        @partial(jax.jit, static_argnums=(0,), donate_argnums=(1, 3))
+        @partial(jax.jit, donate_argnums=(0, 2))
         def _train_step(
-            graphdef: nnx.GraphDef,
             lora_params: nnx.State,
             frozen_state: nnx.State,
             opt_state: Any,
@@ -216,9 +216,8 @@ class Trainer:
 
         self._jitted_step = _train_step
 
-        @partial(jax.jit, static_argnums=(0,))
+        @jax.jit
         def _eval_step(
-            graphdef: nnx.GraphDef,
             lora_params: nnx.State,
             frozen_state: nnx.State,
             batch: PackedBatch,
@@ -229,9 +228,8 @@ class Trainer:
 
         self._jitted_eval = _eval_step
 
-        @partial(jax.jit, static_argnums=(0,))
+        @jax.jit
         def _decode_step(
-            graphdef: nnx.GraphDef,
             lora_params: nnx.State,
             frozen_state: nnx.State,
             padded_ids: jax.Array,
@@ -263,17 +261,17 @@ class Trainer:
 
     def decode_next_token(self, padded_ids: jax.Array, last_pos: jax.Array) -> jax.Array:
         """Predict next token on a bucket-padded input buffer, tracking per-bucket XLA compilations."""
-        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
-        return self._jitted_decode(graphdef, lora_state, frozen_state, padded_ids, last_pos)
+        _, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
+        return self._jitted_decode(lora_state, frozen_state, padded_ids, last_pos)
 
     def evaluate(self, eval_batches: Sequence[PackedBatch]) -> dict[str, float]:
         """Compute average validation loss and perplexity across held-out packed batches."""
         if not eval_batches:
             return {"val_loss": 0.0, "perplexity": 1.0}
-        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
+        _, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
         total_loss = 0.0
         for batch in eval_batches:
-            loss_val = self._jitted_eval(graphdef, lora_state, frozen_state, batch)
+            loss_val = self._jitted_eval(lora_state, frozen_state, batch)
             total_loss += float(jax.device_get(loss_val))
         avg_loss = total_loss / float(len(eval_batches))
         ppl = float(math.exp(min(avg_loss, 50.0)))
@@ -281,10 +279,10 @@ class Trainer:
 
     def train_step(self, batch: PackedBatch) -> float:
         """Run a single training step on a packed batch, recording compile and step times."""
-        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
+        _, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
         t0 = time.perf_counter()
         loss_val, new_lora_state, self.opt_state = self._jitted_step(
-            graphdef, lora_state, frozen_state, self.opt_state, batch
+            lora_state, frozen_state, self.opt_state, batch
         )
         # Block until computation is finished to measure accurate device timing
         loss = float(jax.device_get(loss_val))
