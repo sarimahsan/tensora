@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import math
 import time
 from typing import Any, Callable, Sequence
@@ -45,11 +46,11 @@ def _model_has_pissa(model: CausalLM) -> bool:
     return False
 
 
-def create_optimizer(
+def create_optax_transform(
     model: CausalLM,
     config: TrainingConfig,
-) -> tuple[nnx.Optimizer, optax.Schedule]:
-    """Create Optax AdamW optimizer tracking only `LoRAParam` variables (with LoRA+ / PiSSA / DoRA support)."""
+) -> tuple[optax.GradientTransformation, optax.Schedule]:
+    """Create Optax AdamW transform and LR schedule (with LoRA+ / PiSSA / DoRA support)."""
     warmup_steps = min(config.warmup_steps, max(0, config.total_steps - 1))
     decay_steps = max(config.total_steps, warmup_steps + 1)
     has_pissa = _model_has_pissa(model)
@@ -129,6 +130,15 @@ def create_optimizer(
             ),
         )
 
+    return tx, schedule_a
+
+
+def create_optimizer(
+    model: CausalLM,
+    config: TrainingConfig,
+) -> tuple[nnx.Optimizer, optax.Schedule]:
+    """Create Optax AdamW optimizer tracking only `LoRAParam` variables (with LoRA+ / PiSSA / DoRA support)."""
+    tx, schedule_a = create_optax_transform(model, config)
     # Optax only tracks LoRAParam, freezing base weights and FrozenAdapterState
     optimizer = nnx.Optimizer(model, tx, wrt=LoRAParam)
     return optimizer, schedule_a
@@ -171,7 +181,9 @@ class Trainer:
     ) -> None:
         self.model = model
         self.config = config or TrainingConfig()
-        self.optimizer, self.schedule = create_optimizer(model, self.config)
+        self.tx, self.schedule = create_optax_transform(model, self.config)
+        _, lora_state, _ = nnx.split(self.model, LoRAParam, ...)
+        self.opt_state = self.tx.init(lora_state)
         self.step_count = 0
         self.compile_count = 0
         self.eval_compile_count = 0
@@ -180,36 +192,48 @@ class Trainer:
         self.total_compile_time = 0.0
         self.step_times: list[float] = []
 
-        # Pure step function wrapped with nnx.jit
-        @nnx.jit
+        # Split frozen base weights from trainable LoRA params so XLA never copies or returns
+        # the multi-GB frozen state across JIT boundaries (critical for 7B+ on 16GB TPU v5e).
+        @partial(jax.jit, static_argnums=(0,), donate_argnums=(1, 3))
         def _train_step(
-            model: CausalLM,
-            optimizer: nnx.Optimizer,
+            graphdef: nnx.GraphDef,
+            lora_params: nnx.State,
+            frozen_state: nnx.State,
+            opt_state: Any,
             batch: PackedBatch,
-        ) -> jax.Array:
-            # Python body inside @nnx.jit only executes when JAX traces/compiles a new signature
+        ) -> tuple[jax.Array, nnx.State, Any]:
+            # Python body inside @jax.jit only executes when JAX traces/compiles a new signature
             self.compile_count += 1
-            diff_state = nnx.DiffState(0, LoRAParam)
-            grad_fn = nnx.value_and_grad(compute_loss, argnums=diff_state)
-            loss, grads = grad_fn(model, batch)
-            try:
-                optimizer.update(model, grads)
-            except TypeError:
-                optimizer.update(grads)
-            return loss
+
+            def _loss_fn(ls: nnx.State) -> jax.Array:
+                model_view = nnx.merge(graphdef, ls, frozen_state)
+                return compute_loss(model_view, batch, use_chunked_loss=True)
+
+            loss, grads = jax.value_and_grad(_loss_fn)(lora_params)
+            updates, new_opt_state = self.tx.update(grads, opt_state, lora_params)
+            new_lora_params = optax.apply_updates(lora_params, updates)
+            return loss, new_lora_params, new_opt_state
 
         self._jitted_step = _train_step
 
-        @nnx.jit
-        def _eval_step(model: CausalLM, batch: PackedBatch) -> jax.Array:
+        @partial(jax.jit, static_argnums=(0,))
+        def _eval_step(
+            graphdef: nnx.GraphDef,
+            lora_params: nnx.State,
+            frozen_state: nnx.State,
+            batch: PackedBatch,
+        ) -> jax.Array:
             self.eval_compile_count += 1
-            return compute_loss(model, batch, use_chunked_loss=True)
+            model_view = nnx.merge(graphdef, lora_params, frozen_state)
+            return compute_loss(model_view, batch, use_chunked_loss=True)
 
         self._jitted_eval = _eval_step
 
-        @nnx.jit
+        @partial(jax.jit, static_argnums=(0,))
         def _decode_step(
-            model: CausalLM,
+            graphdef: nnx.GraphDef,
+            lora_params: nnx.State,
+            frozen_state: nnx.State,
             padded_ids: jax.Array,
             last_pos: jax.Array,
         ) -> jax.Array:
@@ -217,14 +241,15 @@ class Trainer:
             self.decode_bucket_compiles[bucket_len] = (
                 self.decode_bucket_compiles.get(bucket_len, 0) + 1
             )
-            if hasattr(model, "forward_hidden") and hasattr(model, "_compute_logits"):
+            model_view = nnx.merge(graphdef, lora_params, frozen_state)
+            if hasattr(model_view, "forward_hidden") and hasattr(model_view, "_compute_logits"):
                 # Avoid materializing the full [1, bucket_len, vocab] logit buffer by projecting
                 # only the final active position to vocabulary logits
-                hidden = model.forward_hidden(padded_ids)
+                hidden = model_view.forward_hidden(padded_ids)
                 h_last = jnp.take(hidden, last_pos, axis=1)  # shape (batch, hidden_dim)
-                logits_last = model._compute_logits(h_last[:, None, :])  # shape (batch, 1, vocab)
+                logits_last = model_view._compute_logits(h_last[:, None, :])  # shape (batch, 1, vocab)
                 return jnp.argmax(logits_last[0, 0, :])
-            logits, _ = model(padded_ids)
+            logits, _ = model_view(padded_ids)
             return jnp.argmax(logits[0, last_pos, :])
 
         self._jitted_decode = _decode_step
@@ -238,15 +263,17 @@ class Trainer:
 
     def decode_next_token(self, padded_ids: jax.Array, last_pos: jax.Array) -> jax.Array:
         """Predict next token on a bucket-padded input buffer, tracking per-bucket XLA compilations."""
-        return self._jitted_decode(self.model, padded_ids, last_pos)
+        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
+        return self._jitted_decode(graphdef, lora_state, frozen_state, padded_ids, last_pos)
 
     def evaluate(self, eval_batches: Sequence[PackedBatch]) -> dict[str, float]:
         """Compute average validation loss and perplexity across held-out packed batches."""
         if not eval_batches:
             return {"val_loss": 0.0, "perplexity": 1.0}
+        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
         total_loss = 0.0
         for batch in eval_batches:
-            loss_val = self._jitted_eval(self.model, batch)
+            loss_val = self._jitted_eval(graphdef, lora_state, frozen_state, batch)
             total_loss += float(jax.device_get(loss_val))
         avg_loss = total_loss / float(len(eval_batches))
         ppl = float(math.exp(min(avg_loss, 50.0)))
@@ -254,11 +281,15 @@ class Trainer:
 
     def train_step(self, batch: PackedBatch) -> float:
         """Run a single training step on a packed batch, recording compile and step times."""
+        graphdef, lora_state, frozen_state = nnx.split(self.model, LoRAParam, ...)
         t0 = time.perf_counter()
-        loss_val = self._jitted_step(self.model, self.optimizer, batch)
+        loss_val, new_lora_state, self.opt_state = self._jitted_step(
+            graphdef, lora_state, frozen_state, self.opt_state, batch
+        )
         # Block until computation is finished to measure accurate device timing
         loss = float(jax.device_get(loss_val))
         t1 = time.perf_counter()
+        nnx.update(self.model, new_lora_state)
 
         step_duration = t1 - t0
         self.step_times.append(step_duration)
