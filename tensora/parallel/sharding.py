@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from flax import nnx
 import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-import jax.numpy as jnp
 
 from tensora.data.packer import PackedBatch
-from tensora.lora.layer import LoRALinear, LoRAParam
+from tensora.lora.layer import LoRALinear
 from tensora.model.decoder import CausalLM
 
 
@@ -39,6 +38,101 @@ def shard_packed_batch(
     )
 
 
+def replicate_packed_batch(
+    batch: PackedBatch,
+    mesh: Mesh,
+) -> PackedBatch:
+    """Replicate a `PackedBatch` across all devices in `mesh` (`P()`).
+
+    Used for evaluation and bucketed decoding where `batch_size` (e.g. 1) may be
+    smaller than the number of devices in the mesh.
+    """
+    replicated = NamedSharding(mesh, P())
+    return PackedBatch(
+        input_ids=jax.device_put(batch.input_ids, replicated),
+        labels=jax.device_put(batch.labels, replicated),
+        segment_ids=jax.device_put(batch.segment_ids, replicated),
+        loss_mask=jax.device_put(batch.loss_mask, replicated),
+    )
+
+
+def _place_2d_base_weight(
+    arr: jax.Array,
+    *,
+    strategy: Literal["replicated", "fsdp"],
+    fsdp_sharding: NamedSharding,
+    replicated_sharding: NamedSharding,
+    axis_size: int,
+) -> jax.Array:
+    """Place a 2D base weight using FSDP (`P(axis, None)`) when divisible, else replicate."""
+    if strategy == "fsdp" and arr.ndim == 2 and axis_size > 1 and (arr.shape[0] % axis_size == 0):
+        return jax.device_put(arr, fsdp_sharding)
+    if strategy == "fsdp" and arr.ndim == 2 and axis_size == 1:
+        return jax.device_put(arr, fsdp_sharding)
+    return jax.device_put(arr, replicated_sharding)
+
+
+def _shard_linear_module(
+    mod: Any,
+    *,
+    strategy: Literal["replicated", "fsdp"],
+    fsdp_sharding: NamedSharding,
+    replicated_sharding: NamedSharding,
+    axis_size: int,
+) -> None:
+    """Shard a linear, QuantizedLinear, or LoRALinear module in place."""
+    if mod is None:
+        return
+
+    if isinstance(mod, LoRALinear):
+        base = mod.base_linear
+        if hasattr(base, "kernel") and getattr(base, "kernel") is not None:
+            base.kernel.value = _place_2d_base_weight(
+                base.kernel.value,
+                strategy=strategy,
+                fsdp_sharding=fsdp_sharding,
+                replicated_sharding=replicated_sharding,
+                axis_size=axis_size,
+            )
+        elif (
+            hasattr(base, "qweight")
+            and getattr(base, "qweight") is not None
+            and not hasattr(base, "group_size")
+        ):
+            # INT8 QuantizedLinear: qweight has shape (in_features, out_features)
+            base.qweight.value = _place_2d_base_weight(
+                base.qweight.value,
+                strategy=strategy,
+                fsdp_sharding=fsdp_sharding,
+                replicated_sharding=replicated_sharding,
+                axis_size=axis_size,
+            )
+
+        # LoRA parameters are small; keep replicated for low-overhead communication
+        mod.lora_a.value = jax.device_put(mod.lora_a.value, replicated_sharding)
+        mod.lora_b.value = jax.device_put(mod.lora_b.value, replicated_sharding)
+    elif hasattr(mod, "kernel") and getattr(mod, "kernel") is not None:
+        mod.kernel.value = _place_2d_base_weight(
+            mod.kernel.value,
+            strategy=strategy,
+            fsdp_sharding=fsdp_sharding,
+            replicated_sharding=replicated_sharding,
+            axis_size=axis_size,
+        )
+    elif (
+        hasattr(mod, "qweight")
+        and getattr(mod, "qweight") is not None
+        and not hasattr(mod, "group_size")
+    ):
+        mod.qweight.value = _place_2d_base_weight(
+            mod.qweight.value,
+            strategy=strategy,
+            fsdp_sharding=fsdp_sharding,
+            replicated_sharding=replicated_sharding,
+            axis_size=axis_size,
+        )
+
+
 def shard_model_params(
     model: CausalLM,
     mesh: Mesh,
@@ -47,19 +141,23 @@ def shard_model_params(
 ) -> None:
     """In-place shard or partition model parameters across a device mesh.
 
+    Supports BF16 `nnx.Linear`, INT8 `QuantizedLinear`, INT4 `QuantizedLinear4Bit`,
+    `LoRALinear` (including PiSSA/DoRA buffers), and Qwen3 `q_norm`/`k_norm`.
+
     Args:
-        model: `CausalLM` instance (with or without LoRA injected).
+        model: `CausalLM` instance (with or without LoRA/quantization applied).
         mesh: Active JAX device mesh.
         strategy:
             - `"replicated"`: All parameters replicated across chips (`P()`).
-            - `"fsdp"`: Large 2D base linear kernels partitioned across `axis_name` (`P(axis_name, None)`),
-              reducing per-chip HBM usage for foundation weights.
-        axis_name: Mesh axis name to shard along (default: `"data"` or `"fsdp"`).
+            - `"fsdp"`: Large 2D base linear weights (`kernel` / INT8 `qweight`) partitioned
+              across `axis_name` (`P(axis_name, None)`), reducing per-chip HBM usage.
+        axis_name: Mesh axis name to shard along (default: `"data"`).
     """
     replicated_sharding = NamedSharding(mesh, P())
     fsdp_sharding = NamedSharding(mesh, P(axis_name, None))
+    axis_size = int(mesh.shape[axis_name])
 
-    # 1. Embeddings & Final Norm
+    # 1. Embeddings, Final Norm, and optional LM Head
     if hasattr(model, "embed_tokens"):
         model.embed_tokens.embedding.value = jax.device_put(
             model.embed_tokens.embedding.value, replicated_sharding
@@ -69,14 +167,16 @@ def shard_model_params(
             model.norm.weight.value, replicated_sharding
         )
     if hasattr(model, "lm_head") and model.lm_head is not None:
-        target_sharding = fsdp_sharding if strategy == "fsdp" else replicated_sharding
-        model.lm_head.kernel.value = jax.device_put(
-            model.lm_head.kernel.value, target_sharding
+        _shard_linear_module(
+            model.lm_head,
+            strategy=strategy,
+            fsdp_sharding=fsdp_sharding,
+            replicated_sharding=replicated_sharding,
+            axis_size=axis_size,
         )
 
-    # 2. Decoder layers
+    # 2. Decoder layers (norms, attention projections, MLP projections)
     for layer in model.layers:
-        # Layer norms
         layer.input_layernorm.weight.value = jax.device_put(
             layer.input_layernorm.weight.value, replicated_sharding
         )
@@ -84,40 +184,41 @@ def shard_model_params(
             layer.post_attention_layernorm.weight.value, replicated_sharding
         )
 
-        # Attention projections (q_proj, k_proj, v_proj, o_proj)
         for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            mod = getattr(layer.self_attn, proj_name, None)
-            if mod is not None:
-                if isinstance(mod, LoRALinear):
-                    base_sharding = fsdp_sharding if strategy == "fsdp" else replicated_sharding
-                    mod.base_linear.kernel.value = jax.device_put(
-                        mod.base_linear.kernel.value, base_sharding
-                    )
-                    # LoRA parameters are small; keep replicated for low-overhead communication
-                    mod.lora_a.value = jax.device_put(mod.lora_a.value, replicated_sharding)
-                    mod.lora_b.value = jax.device_put(mod.lora_b.value, replicated_sharding)
-                elif hasattr(mod, "kernel"):
-                    base_sharding = fsdp_sharding if strategy == "fsdp" else replicated_sharding
-                    mod.kernel.value = jax.device_put(mod.kernel.value, base_sharding)
+            _shard_linear_module(
+                getattr(layer.self_attn, proj_name, None),
+                strategy=strategy,
+                fsdp_sharding=fsdp_sharding,
+                replicated_sharding=replicated_sharding,
+                axis_size=axis_size,
+            )
 
-        # MLP projections (gate_proj, up_proj, down_proj)
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
-            mod = getattr(layer.mlp, mlp_name, None)
-            if mod is not None:
-                if isinstance(mod, LoRALinear):
-                    base_sharding = fsdp_sharding if strategy == "fsdp" else replicated_sharding
-                    mod.base_linear.kernel.value = jax.device_put(
-                        mod.base_linear.kernel.value, base_sharding
-                    )
-                    mod.lora_a.value = jax.device_put(mod.lora_a.value, replicated_sharding)
-                    mod.lora_b.value = jax.device_put(mod.lora_b.value, replicated_sharding)
-                elif hasattr(mod, "kernel"):
-                    base_sharding = fsdp_sharding if strategy == "fsdp" else replicated_sharding
-                    mod.kernel.value = jax.device_put(mod.kernel.value, base_sharding)
+            _shard_linear_module(
+                getattr(layer.mlp, mlp_name, None),
+                strategy=strategy,
+                fsdp_sharding=fsdp_sharding,
+                replicated_sharding=replicated_sharding,
+                axis_size=axis_size,
+            )
+
+    # 3. Guarantee every remaining array leaf (biases, Qwen3 q_norm/k_norm, SmoothQuant
+    # scales, INT8/INT4 scales, PiSSA/DoRA buffers) is placed on `mesh` with no stragglers.
+    def _ensure_on_mesh(x: Any) -> Any:
+        if isinstance(x, jax.Array):
+            sh = getattr(x, "sharding", None)
+            if isinstance(sh, NamedSharding) and sh.mesh == mesh:
+                return x
+            return jax.device_put(x, replicated_sharding)
+        return x
+
+    full_state = nnx.state(model)
+    full_state = jax.tree_util.tree_map(_ensure_on_mesh, full_state)
+    nnx.update(model, full_state)
 
 
 __all__ = [
+    "replicate_packed_batch",
     "shard_model_params",
     "shard_packed_batch",
 ]
-

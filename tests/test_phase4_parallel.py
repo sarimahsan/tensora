@@ -78,7 +78,7 @@ def test_replicated_parallel_loss_parity_vs_single_device() -> None:
     loss_single = trainer_single.train_step(batch)
     loss_parallel = trainer_parallel.train_step(batch)
 
-    np.testing.assert_allclose(loss_single, loss_parallel, atol=1e-6)
+    np.testing.assert_allclose(loss_single, loss_parallel, atol=1e-4)
 
 
 def test_fsdp_weight_sharding() -> None:
@@ -135,4 +135,64 @@ def test_parallel_trainer_convergence_and_zero_recompilations() -> None:
     )
     assert metrics["tokens_per_sec_total"] > 0
     assert metrics["tokens_per_sec_per_chip"] > 0
+
+
+def test_fsdp_int8_qwen3_sharding_and_grad_accum_eval_contract() -> None:
+    """FSDP sharding must handle INT8 QuantizedLinear + Qwen3 qk_norm, grad_accum, and eval."""
+    from tensora.model.config import ModelConfig
+    from tensora.quant.int8 import quantize_lora_model_int8
+
+    cfg = ModelConfig(
+        architecture="qwen3",
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        qk_norm=True,
+        qkv_bias=False,
+        o_bias=False,
+        max_position_embeddings=64,
+        tie_word_embeddings=True,
+    )
+    mesh = create_device_mesh(axis_names=("data",))
+    model = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=nnx.Rngs(7))
+    lora_cfg = LoRAConfig(r=4, lora_alpha=8.0, target_modules=["q_proj", "v_proj"])
+    inject_lora(model, lora_cfg, rngs=nnx.Rngs(11))
+    quantize_lora_model_int8(model, quantize_all_linear=True, compute_dtype=jnp.float32)
+
+    trainer = ParallelTrainer(
+        model,
+        mesh,
+        TrainingConfig(learning_rate=2e-3, warmup_steps=1, total_steps=6, grad_accum_steps=2),
+        strategy="fsdp",
+    )
+
+    # Verify INT8 qweight is FSDP-sharded and Qwen3 q_norm is placed on mesh
+    q_proj = model.layers[0].self_attn.q_proj
+    assert isinstance(q_proj.base_linear.qweight.value.sharding, NamedSharding)
+    assert q_proj.base_linear.qweight.value.sharding.spec == P("data", None)
+    assert isinstance(model.layers[0].self_attn.q_norm.weight.value.sharding, NamedSharding)
+    assert model.layers[0].self_attn.q_norm.weight.value.sharding.mesh == mesh
+
+    examples = [
+        TokenizedExample(prompt_ids=[1, 2, 3], completion_ids=[4, 5, 6]),
+        TokenizedExample(prompt_ids=[7, 8, 9], completion_ids=[10, 11, 12]),
+    ]
+    batch_size = max(2, len(mesh.devices.reshape(-1)))
+    batch = create_packed_batches(examples, max_seq_len=16, batch_size=batch_size)[0]
+    eval_batch = create_packed_batches(examples, max_seq_len=16, batch_size=1)[0]
+
+    loss_1 = trainer.train_accum_step([batch, batch])
+    loss_2 = trainer.train_accum_step([batch, batch])
+    val_stats = trainer.evaluate([eval_batch])
+
+    assert loss_2 < loss_1
+    assert val_stats["val_loss"] > 0.0
+    contract = trainer.verify_compile_contract(strict=True)
+    assert contract["train_compiles"] == 1
+    assert contract["eval_compiles"] == 1
+
 

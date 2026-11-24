@@ -74,7 +74,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
         num_steps=_pick("steps", args.steps, 30),
         dataset_samples=_pick("samples", args.samples, 200),
         seq_len=_pick("seq_len", args.seq_len, 512),
+        batch_size=_pick("batch_size", args.batch_size, None),
         grad_accum_steps=_pick("grad_accum_steps", args.grad_accum_steps, 1),
+        strategy=_pick("strategy", args.strategy, "auto"),
         learning_rate=_pick("lr", args.lr, None),
         lora_r=_pick("lora_r", args.lora_r, 16),
         lora_alpha=_pick("lora_alpha", args.lora_alpha, 32.0),
@@ -236,7 +238,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--steps", type=int, default=30)
     p_train.add_argument("--samples", type=int, default=200)
     p_train.add_argument("--seq-len", "--seq_len", dest="seq_len", type=int, default=512)
+    p_train.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=None, help="Global per-step batch size (defaults to num_devices, e.g. 8 on TPU v5e-8).")
     p_train.add_argument("--grad-accum-steps", "--grad_accum_steps", dest="grad_accum_steps", type=int, default=1, help="Number of microbatches per optimizer step via lax.scan.")
+    p_train.add_argument("--strategy", choices=["auto", "replicated", "fsdp"], default="auto", help="Multi-chip parallelism strategy when >1 TPU chip is available.")
     p_train.add_argument("--lr", type=float, default=None)
     p_train.add_argument("--lora-r", "--lora_r", dest="lora_r", type=int, default=16)
     p_train.add_argument("--lora-alpha", "--lora_alpha", dest="lora_alpha", type=float, default=32.0)

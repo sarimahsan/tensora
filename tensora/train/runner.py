@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -17,6 +18,8 @@ from tensora.eval.generation import evaluate_generation
 from tensora.lora.export import export_peft_adapter
 from tensora.lora.inject import ALL_LINEAR_MODULES, LoRAConfig, count_lora_parameters, inject_lora
 from tensora.model.loader import load_hf_weights
+from tensora.parallel.mesh import create_device_mesh
+from tensora.parallel.trainer import ParallelTrainer
 from tensora.quant.int4 import quantize_lora_model_int4
 from tensora.quant.int8 import calibrate_smoothquant, quantize_lora_model_int8
 from tensora.quant.metrics import format_memory_report, measure_model_memory
@@ -38,7 +41,9 @@ def run_scaling_experiment(
     num_steps: int = 50,
     dataset_samples: int = 300,
     seq_len: int = 512,
+    batch_size: int | None = None,
     grad_accum_steps: int = 1,
+    strategy: str = "auto",
     learning_rate: float | None = None,
     lora_r: int = 16,
     lora_alpha: float = 32.0,
@@ -107,15 +112,30 @@ def run_scaling_experiment(
     mode_tags.append(f"LR:{actual_lr:.1e}")
 
     device_kind = str(getattr(devices[0], "device_kind", devices[0].platform))
+    num_devices = len(devices)
+    effective_batch_size = num_devices if batch_size is None else int(batch_size)
+    if effective_batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {effective_batch_size}")
+    if num_devices > 1 and (effective_batch_size % num_devices != 0):
+        raise ValueError(
+            f"batch_size={effective_batch_size} must be divisible by num_devices={num_devices} "
+            f"(e.g. {num_devices}, {num_devices * 2})."
+        )
+    eff_grad_accum = max(1, int(grad_accum_steps))
+    step_tokens_preview = effective_batch_size * seq_len * eff_grad_accum
+
     print("=" * 70)
     print("Tensora: Large Model Scaling & Fine-Tuning Benchmark")
     print("=" * 70)
     print(f"Target Model   : {model_id}")
     print(f"Dataset        : {dataset}")
     print(f"Precision Mode : {' + '.join(mode_tags)}")
-    print(f"Hardware       : {len(devices)} device(s) - {device_kind}")
+    print(f"Hardware       : {num_devices} device(s) - {device_kind}")
     print(f"Cache Dir      : {cache_info['cache_dir']} (persistent={cache_info['persistent_across_vms']})")
-    print(f"Sequence Length: {seq_len} tokens (grad_accum={max(1, int(grad_accum_steps))})")
+    print(
+        f"Batch & Seq    : batch={effective_batch_size} ({effective_batch_size // num_devices}/chip) "
+        f"x seq_len={seq_len} (grad_accum={eff_grad_accum}, {step_tokens_preview:,} tok/step)"
+    )
     print(f"Total Steps    : {num_steps}")
     print("=" * 70)
 
@@ -137,14 +157,14 @@ def run_scaling_experiment(
         model.config,
         precision=precision,
         seq_len=seq_len,
-        batch_size=1,
+        batch_size=effective_batch_size,
         lora_r=lora_r,
         target_modules=resolved_targets,
         init_mode=init_mode,
         use_dora=use_dora,
         act_quant=act_quant,
         gradient_checkpointing=gradient_checkpointing,
-        num_devices=len(devices),
+        num_devices=num_devices,
         device_kind=device_kind,
     )
     print("\n" + format_plan_report(plan))
@@ -189,8 +209,13 @@ def run_scaling_experiment(
     eval_pairs = all_pairs[dataset_samples:]
 
     tokenized_train = tokenize_pairs(train_pairs, tokenizer)
-    packed_batches = create_packed_batches(tokenized_train, max_seq_len=seq_len, batch_size=1)
-    print(f"Constructed {len(packed_batches)} training packed batches of length {seq_len}.")
+    packed_batches = create_packed_batches(
+        tokenized_train, max_seq_len=seq_len, batch_size=effective_batch_size
+    )
+    print(
+        f"Constructed {len(packed_batches)} training packed batches of shape "
+        f"({effective_batch_size}, {seq_len})."
+    )
     print("\n" + format_loss_mask_preview(packed_batches, tokenizer, max_samples=2))
 
     tokenized_eval = tokenize_pairs(eval_pairs, tokenizer)
@@ -219,7 +244,10 @@ def run_scaling_experiment(
             print(
                 "\n  [SmoothQuant] Calibrating channel smoothing scales on dataset to suppress activation outliers..."
             )
-            cal_batches = packed_batches[: min(4, len(packed_batches))]
+            cal_batches = [
+                jax.tree_util.tree_map(lambda x: x[:1], b)
+                for b in packed_batches[: min(4, len(packed_batches))]
+            ]
             cal_stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
             if cal_stats:
                 avg_sup = float(np.mean(list(cal_stats.values())))
@@ -251,8 +279,7 @@ def run_scaling_experiment(
 
     gc.collect()
 
-    # 5. Initialize Trainer (tracks compile counts across train, eval, and decode buckets)
-    eff_grad_accum = max(1, int(grad_accum_steps))
+    # 5. Initialize Trainer (single-chip Trainer or multi-chip ParallelTrainer)
     total_opt_steps = num_steps
     if resume_from:
         import json as _json
@@ -270,9 +297,38 @@ def run_scaling_experiment(
         grad_accum_steps=eff_grad_accum,
         lora_plus_ratio=lora_plus_ratio,
     )
-    trainer = Trainer(model, train_cfg, decode_buckets=DEFAULT_DECODE_BUCKETS)
+    if num_devices > 1:
+        mesh = create_device_mesh(axis_names=("data",))
+        if strategy == "auto":
+            chip_hbm_mb = float(plan.get("chip_hbm_gb", 16.0)) * 1024.0
+            est_peak_mb = float(plan.get("estimated_peak_hbm_mb", 0.0))
+            resolved_strategy = (
+                "fsdp"
+                if (precision.lower() == "bf16" or est_peak_mb > chip_hbm_mb * 0.55)
+                else "replicated"
+            )
+        else:
+            resolved_strategy = strategy
+        print(
+            f"\n[Parallel] Activating {num_devices}-chip ParallelTrainer "
+            f"(mesh=({num_devices},) 'data', strategy={resolved_strategy.upper()})."
+        )
+        trainer: Trainer = ParallelTrainer(
+            model,
+            mesh,
+            train_cfg,
+            strategy=resolved_strategy,
+            data_axis="data",
+            decode_buckets=DEFAULT_DECODE_BUCKETS,
+        )
+    else:
+        resolved_strategy = "single"
+        trainer = Trainer(model, train_cfg, decode_buckets=DEFAULT_DECODE_BUCKETS)
+
     if resume_from:
         _, resumed_step = load_trainer_checkpoint(trainer, resume_from)
+        if isinstance(trainer, ParallelTrainer):
+            trainer.sync_sharding()
         print(f"\n[Checkpoint] Resumed LoRA + Optax state from {resume_from} at step {resumed_step}.")
 
     # 6. Pre-Fine-Tuning Evaluation (Validation Loss + Perplexity + Bucketed Generation)
@@ -306,7 +362,7 @@ def run_scaling_experiment(
     step_times = []
     losses = []
     tokens_processed = 0
-    step_tokens = seq_len * eff_grad_accum
+    step_tokens = effective_batch_size * seq_len * eff_grad_accum
     start_step = trainer.step_count
     batch_cursor = start_step * eff_grad_accum
 
@@ -344,7 +400,8 @@ def run_scaling_experiment(
 
     steady_times = step_times[1:] if len(step_times) > 1 else step_times
     avg_steady_ms = (sum(steady_times) / len(steady_times)) * 1000.0
-    avg_tok_s = step_tokens / (avg_steady_ms / 1000.0)
+    avg_total_tok_s = step_tokens / (avg_steady_ms / 1000.0)
+    avg_tok_s = avg_total_tok_s / float(num_devices)
     total_wall_time_s = time.perf_counter() - t_run_start
 
     # 8. Post-Fine-Tuning Evaluation
@@ -409,7 +466,13 @@ def run_scaling_experiment(
         )
     print(f"Compile Latency (1st) : {step_times[0]:.2f}s ({cache_status['status']})")
     print(f"Avg Steady Step Time  : {avg_steady_ms:.1f} ms")
-    print(f"Steady Throughput     : {avg_tok_s:.1f} tokens/sec/chip")
+    if num_devices > 1:
+        print(
+            f"Steady Throughput     : {avg_total_tok_s:.1f} tok/s total "
+            f"({avg_tok_s:.1f} tok/s/chip x {num_devices} chips, strategy={resolved_strategy.upper()})"
+        )
+    else:
+        print(f"Steady Throughput     : {avg_tok_s:.1f} tokens/sec/chip")
     print(
         f"Hardware MFU          : {perf_cost['mfu_percent']:.2f}% "
         f"({perf_cost['achieved_tflops_per_chip']:.1f} / {perf_cost['peak_tflops']:.0f} {perf_cost['peak_unit']} on {perf_cost['display_name']})"
