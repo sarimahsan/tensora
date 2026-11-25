@@ -307,7 +307,7 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, Any]:
                 for key in f.keys():
                     tensors[key] = f.get_tensor(key)
         except TypeError:
-            with safe_open(str(file_path), framework="flax") as f:
+            with safe_open(str(file_path), framework="flax", device="cpu") as f:
                 for key in f.keys():
                     tensors[key] = f.get_tensor(key)
     return tensors
