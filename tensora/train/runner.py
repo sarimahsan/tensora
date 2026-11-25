@@ -32,7 +32,11 @@ from tensora.runtime import (
     disable_torch_tpu,
     init_devices,
 )
-from tensora.train.checkpoint import load_trainer_checkpoint, save_trainer_checkpoint
+from tensora.train.checkpoint import (
+    _resolve_checkpoint_dir,
+    load_trainer_checkpoint,
+    save_trainer_checkpoint,
+)
 from tensora.train.trainer import DEFAULT_DECODE_BUCKETS, Trainer, TrainingConfig
 
 
@@ -325,7 +329,7 @@ def run_scaling_experiment(
     if resume_from:
         import json as _json
 
-        meta_path = Path(resume_from) / "tensora_metadata.json"
+        meta_path = _resolve_checkpoint_dir(resume_from) / "tensora_metadata.json"
         if meta_path.is_file():
             with open(meta_path, "r", encoding="utf-8") as _f:
                 total_opt_steps += int(_json.load(_f).get("step", 0))

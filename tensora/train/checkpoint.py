@@ -114,12 +114,32 @@ def save_checkpoint(
     return out_dir
 
 
+def _resolve_checkpoint_dir(checkpoint_dir: str | Path) -> Path:
+    """Resolve a step directory or auto-select the latest `step_*` subdir inside a parent dir."""
+    path = Path(checkpoint_dir)
+    if (path / "adapter_config.json").is_file():
+        return path
+    step_dirs: list[tuple[int, Path]] = []
+    if path.is_dir():
+        for child in path.iterdir():
+            if child.is_dir() and child.name.startswith("step_") and (child / "adapter_config.json").is_file():
+                try:
+                    step_num = int(child.name.split("_", 1)[1])
+                except ValueError:
+                    step_num = -1
+                step_dirs.append((step_num, child))
+    if step_dirs:
+        step_dirs.sort(key=lambda pair: pair[0])
+        return step_dirs[-1][1]
+    return path
+
+
 def load_checkpoint(
     model: CausalLM,
     checkpoint_dir: str | Path,
 ) -> tuple[LoRAConfig, int]:
     """Resume LoRA weights and extract saved training step."""
-    path = Path(checkpoint_dir)
+    path = _resolve_checkpoint_dir(checkpoint_dir)
     config = load_peft_adapter(model, path)
 
     step = 0
@@ -156,10 +176,11 @@ def load_trainer_checkpoint(
     checkpoint_dir: str | Path,
 ) -> tuple[LoRAConfig, int]:
     """Restore LoRA adapter, Optax optimizer state (if present), and `trainer.step_count`."""
-    lora_cfg, step = load_checkpoint(trainer.model, checkpoint_dir)
-    opt_file = Path(checkpoint_dir) / "optimizer_state.safetensors"
+    resolved = _resolve_checkpoint_dir(checkpoint_dir)
+    lora_cfg, step = load_checkpoint(trainer.model, resolved)
+    opt_file = resolved / "optimizer_state.safetensors"
     if opt_file.is_file():
-        trainer.opt_state = restore_optimizer_state(checkpoint_dir, trainer.opt_state)
+        trainer.opt_state = restore_optimizer_state(resolved, trainer.opt_state)
     trainer.step_count = step
     return lora_cfg, step
 
