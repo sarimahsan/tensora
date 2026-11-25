@@ -9,7 +9,6 @@ This document tracks the core engineering gaps resolved and the highest-ROI mile
 1. **Frozen/Trainable XLA State Separation (`tensora/train/trainer.py`)**
    - Split `model` via `nnx.split(model, LoRAParam, ...)` into trainable `lora_state` and read-only `frozen_state`, with `donate_argnums=(0, 2)` on `lora_params` and `opt_state`.
    - Eliminates full-model parameter output allocation under `@nnx.jit`, enabling **Qwen2.5-7B (7.6B params)** in **INT8 W8A8 MXU + SmoothQuant** to train cleanly inside **16 GB TPU v5e-1** HBM (`7.94 GB` footprint, **2,714–2,757 tok/s/chip**, **27.2–27.6% INT8 MFU**).
-
 2. **Microbatch Gradient Accumulation via `jax.lax.scan` (`tensora/train/trainer.py`, `tensora/train/runner.py`, `tensora/cli/main.py`)**
    - Wired `grad_accum_steps > 1` (`--grad-accum-steps`) using `jax.lax.scan` over stacked microbatches.
    - Enables large effective batch sizes on memory-constrained single chips (`16 GB` v5e-1) with single-microbatch peak activation HBM and a strict `1/1` compile count, smoothing `batch_size=1` gradient noise.

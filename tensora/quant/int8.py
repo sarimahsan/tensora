@@ -459,9 +459,10 @@ def calibrate_smoothquant(
             input_ids = getattr(batch, "input_ids", batch)
             segment_ids = getattr(batch, "segment_ids", None)
             if hasattr(model, "forward_hidden"):
-                model.forward_hidden(input_ids, segment_ids=segment_ids)
+                out = model.forward_hidden(input_ids, segment_ids=segment_ids)
             else:
-                model(input_ids, segment_ids=segment_ids)
+                out, _ = model(input_ids, segment_ids=segment_ids)
+            jax.block_until_ready(out)
     finally:
         for mod in quant_modules.values():
             mod._calibrating = False
