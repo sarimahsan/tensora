@@ -77,9 +77,14 @@ def load_hf_state_dict(
             ("o_proj", cfg.o_bias),
         ):
             raw_w = _get_raw(f"{prefix}.self_attn.{proj_name}.weight")
-            # Swap axes in numpy if raw is ndarray to avoid TPU memory spikes
+            # Swap axes in numpy if raw is ndarray or PyTorch CPU tensor to avoid TPU/XLA-CPU spikes
             if isinstance(raw_w, np.ndarray):
                 kernel_w = np.swapaxes(raw_w, 0, 1)
+            elif hasattr(raw_w, "detach"):
+                t = raw_w.detach().cpu()
+                if str(t.dtype) == "torch.bfloat16":
+                    t = t.float()
+                kernel_w = np.swapaxes(t.numpy(), 0, 1)
             else:
                 kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
 
@@ -113,6 +118,11 @@ def load_hf_state_dict(
             raw_w = _get_raw(f"{prefix}.mlp.{mlp_name}.weight")
             if isinstance(raw_w, np.ndarray):
                 kernel_w = np.swapaxes(raw_w, 0, 1)
+            elif hasattr(raw_w, "detach"):
+                t = raw_w.detach().cpu()
+                if str(t.dtype) == "torch.bfloat16":
+                    t = t.float()
+                kernel_w = np.swapaxes(t.numpy(), 0, 1)
             else:
                 kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
 
@@ -307,9 +317,14 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, Any]:
                 for key in f.keys():
                     tensors[key] = f.get_tensor(key)
         except TypeError:
-            with safe_open(str(file_path), framework="flax", device="cpu") as f:
-                for key in f.keys():
-                    tensors[key] = f.get_tensor(key)
+            try:
+                with safe_open(str(file_path), framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        tensors[key] = f.get_tensor(key)
+            except Exception:
+                with safe_open(str(file_path), framework="flax", device="cpu") as f:
+                    for key in f.keys():
+                        tensors[key] = f.get_tensor(key)
     return tensors
 
 
