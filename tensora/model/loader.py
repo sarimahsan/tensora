@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from flax import nnx
 import jax
@@ -77,27 +78,46 @@ def load_hf_state_dict(
             ("o_proj", cfg.o_bias),
         ):
             raw_w = _get_raw(f"{prefix}.self_attn.{proj_name}.weight")
-            # Swap axes in numpy if raw is ndarray or PyTorch CPU tensor to avoid TPU/XLA-CPU spikes
-            if isinstance(raw_w, np.ndarray):
-                kernel_w = np.swapaxes(raw_w, 0, 1)
-            elif hasattr(raw_w, "detach"):
-                t = raw_w.detach().cpu()
-                if str(t.dtype) == "torch.bfloat16":
-                    t = t.float()
-                kernel_w = np.swapaxes(t.numpy(), 0, 1)
-            else:
-                kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
-
             bias_val = _get(f"{prefix}.self_attn.{proj_name}.bias") if has_bias else None
 
-            if is_int8:
-                qmod = QuantizedLinear.from_kernel(kernel_w, bias=bias_val, compute_dtype=target_dtype)
+            if is_int8 and hasattr(raw_w, "detach"):
+                # Multi-threaded PyTorch CPU quantization (fast + low host RAM)
+                t = raw_w.detach().cpu().float().transpose(0, 1)
+                max_val = t.abs().amax(dim=0, keepdim=True)
+                scale_t = (max_val / 127.0).clamp(min=1e-8)
+                qw_t = (t / scale_t).round().clamp(-128, 127).to(dtype=__import__("torch").int8)
+                qmod = QuantizedLinear(
+                    base_linear=None,
+                    qweight=jnp.asarray(qw_t.numpy()),
+                    scale=jnp.asarray(scale_t.numpy(), dtype=target_dtype),
+                    bias=bias_val.astype(target_dtype) if bias_val is not None else None,
+                    in_features=int(qw_t.shape[0]),
+                    out_features=int(qw_t.shape[1]),
+                    compute_dtype=target_dtype,
+                )
+                del t, max_val, scale_t, qw_t, raw_w
                 setattr(layer.self_attn, proj_name, qmod)
             else:
-                proj_mod = getattr(layer.self_attn, proj_name)
-                proj_mod.kernel.value = _to_jax_array(kernel_w, target_dtype)
-                if has_bias and bias_val is not None:
-                    proj_mod.bias.value = bias_val
+                if isinstance(raw_w, np.ndarray):
+                    kernel_w = np.swapaxes(raw_w, 0, 1)
+                elif hasattr(raw_w, "detach"):
+                    t = raw_w.detach().cpu()
+                    if str(t.dtype) == "torch.bfloat16":
+                        t = t.float()
+                    kernel_w = np.swapaxes(t.numpy(), 0, 1)
+                else:
+                    kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
+
+                if is_int8:
+                    qmod = QuantizedLinear.from_kernel(
+                        kernel_w, bias=bias_val, compute_dtype=target_dtype
+                    )
+                    setattr(layer.self_attn, proj_name, qmod)
+                else:
+                    proj_mod = getattr(layer.self_attn, proj_name)
+                    proj_mod.kernel.value = _to_jax_array(kernel_w, target_dtype)
+                    if has_bias and bias_val is not None:
+                        proj_mod.bias.value = bias_val
 
         # Optional Qwen3 per-head QK RMSNorm
         for norm_name in ("q_norm", "k_norm"):
@@ -116,26 +136,45 @@ def load_hf_state_dict(
         # SwiGLU MLP projections
         for mlp_name in ("gate_proj", "up_proj", "down_proj"):
             raw_w = _get_raw(f"{prefix}.mlp.{mlp_name}.weight")
-            if isinstance(raw_w, np.ndarray):
-                kernel_w = np.swapaxes(raw_w, 0, 1)
-            elif hasattr(raw_w, "detach"):
-                t = raw_w.detach().cpu()
-                if str(t.dtype) == "torch.bfloat16":
-                    t = t.float()
-                kernel_w = np.swapaxes(t.numpy(), 0, 1)
-            else:
-                kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
-
             bias_val = _get(f"{prefix}.mlp.{mlp_name}.bias") if cfg.mlp_bias else None
 
-            if is_int8:
-                qmod = QuantizedLinear.from_kernel(kernel_w, bias=bias_val, compute_dtype=target_dtype)
+            if is_int8 and hasattr(raw_w, "detach"):
+                t = raw_w.detach().cpu().float().transpose(0, 1)
+                max_val = t.abs().amax(dim=0, keepdim=True)
+                scale_t = (max_val / 127.0).clamp(min=1e-8)
+                qw_t = (t / scale_t).round().clamp(-128, 127).to(dtype=__import__("torch").int8)
+                qmod = QuantizedLinear(
+                    base_linear=None,
+                    qweight=jnp.asarray(qw_t.numpy()),
+                    scale=jnp.asarray(scale_t.numpy(), dtype=target_dtype),
+                    bias=bias_val.astype(target_dtype) if bias_val is not None else None,
+                    in_features=int(qw_t.shape[0]),
+                    out_features=int(qw_t.shape[1]),
+                    compute_dtype=target_dtype,
+                )
+                del t, max_val, scale_t, qw_t, raw_w
                 setattr(layer.mlp, mlp_name, qmod)
             else:
-                mlp_mod = getattr(layer.mlp, mlp_name)
-                mlp_mod.kernel.value = _to_jax_array(kernel_w, target_dtype)
-                if cfg.mlp_bias and bias_val is not None:
-                    mlp_mod.bias.value = bias_val
+                if isinstance(raw_w, np.ndarray):
+                    kernel_w = np.swapaxes(raw_w, 0, 1)
+                elif hasattr(raw_w, "detach"):
+                    t = raw_w.detach().cpu()
+                    if str(t.dtype) == "torch.bfloat16":
+                        t = t.float()
+                    kernel_w = np.swapaxes(t.numpy(), 0, 1)
+                else:
+                    kernel_w = jnp.swapaxes(_to_jax_array(raw_w, target_dtype), 0, 1)
+
+                if is_int8:
+                    qmod = QuantizedLinear.from_kernel(
+                        kernel_w, bias=bias_val, compute_dtype=target_dtype
+                    )
+                    setattr(layer.mlp, mlp_name, qmod)
+                else:
+                    mlp_mod = getattr(layer.mlp, mlp_name)
+                    mlp_mod.kernel.value = _to_jax_array(kernel_w, target_dtype)
+                    if cfg.mlp_bias and bias_val is not None:
+                        mlp_mod.bias.value = bias_val
 
     # 3. Final RMSNorm
     model.norm.weight.value = _get("model.norm.weight")
@@ -328,6 +367,84 @@ def load_safetensors_dir(model_dir: str | Path) -> dict[str, Any]:
     return tensors
 
 
+class _LazySafetensorsMapping(Mapping[str, Any]):
+    """On-demand safetensors reader that loads 1 tensor at a time to keep host RAM minimal."""
+
+    def __init__(self, files: list[Path]) -> None:
+        from safetensors import safe_open
+
+        self._handles: list[Any] = []
+        self._key_to_handle: dict[str, Any] = {}
+        for fp in files:
+            handle = None
+            for fw, kw in (
+                ("pt", {"device": "cpu"}),
+                ("numpy", {}),
+                ("flax", {"device": "cpu"}),
+            ):
+                try:
+                    handle = safe_open(str(fp), framework=fw, **kw)
+                    # Probe first key to verify dtype support (e.g. numpy fails on bfloat16)
+                    keys = list(handle.keys())
+                    if keys and fw == "numpy":
+                        _ = handle.get_tensor(keys[0])
+                    break
+                except Exception:
+                    if handle is not None:
+                        try:
+                            handle.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                    handle = None
+            if handle is None:
+                raise RuntimeError(f"Failed to open safetensors shard: {fp}")
+            self._handles.append(handle)
+            for k in handle.keys():
+                self._key_to_handle[k] = handle
+
+    def __getitem__(self, key: str) -> Any:
+        return self._key_to_handle[key].get_tensor(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._key_to_handle)
+
+    def __len__(self) -> int:
+        return len(self._key_to_handle)
+
+    def close(self) -> None:
+        for h in self._handles:
+            try:
+                h.__exit__(None, None, None)
+            except Exception:
+                pass
+        self._handles.clear()
+        self._key_to_handle.clear()
+
+    def __enter__(self) -> _LazySafetensorsMapping:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+def _resolve_safetensors_files(model_dir: str | Path) -> list[Path]:
+    path = Path(model_dir)
+    if path.is_file() and path.suffix == ".safetensors":
+        return [path]
+    index_file = path / "model.safetensors.index.json"
+    if index_file.is_file():
+        with open(index_file, "r", encoding="utf-8") as f:
+            index_data = json.load(f)
+        shard_names = sorted(set(index_data["weight_map"].values()))
+        return [path / name for name in shard_names]
+    if (path / "model.safetensors").is_file():
+        return [path / "model.safetensors"]
+    files = sorted(path.glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"No .safetensors files found in {path}")
+    return files
+
+
 def load_hf_weights(
     model_or_path: str | Path,
     *,
@@ -340,8 +457,7 @@ def load_hf_weights(
 ) -> CausalLM:
     """Instantiate a `CausalLM` and load Hugging Face safetensors weights from local path or Hub.
 
-    Defaults to `empty_init=True` so random initial weights are never allocated on device HBM
-    before being overwritten by the checkpoint tensors.
+    Streams tensors lazily from disk (1 tensor at a time) to keep Host CPU RAM minimal.
     """
     path = Path(model_or_path)
     if not path.exists():
@@ -363,8 +479,10 @@ def load_hf_weights(
         empty_init=empty_init,
         rngs=nnx.Rngs(0),
     )
-    tensors = load_safetensors_dir(path)
-    load_hf_state_dict(model, tensors, precision=precision, strict=strict)
+    files = _resolve_safetensors_files(path)
+    with _LazySafetensorsMapping(files) as lazy_tensors:
+        load_hf_state_dict(model, lazy_tensors, precision=precision, strict=strict)
+    gc.collect()
     return model
 
 

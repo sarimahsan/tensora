@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from typing import Any, Literal
 
 from flax import nnx
@@ -56,6 +57,20 @@ def replicate_packed_batch(
     )
 
 
+def _move_and_free(arr: jax.Array, sharding: NamedSharding) -> jax.Array:
+    """Move `arr` to `sharding` and immediately delete the old buffer to reclaim Host CPU RAM."""
+    old_sh = getattr(arr, "sharding", None)
+    if isinstance(old_sh, NamedSharding) and old_sh == sharding:
+        return arr
+    new_arr = jax.device_put(arr, sharding)
+    if new_arr is not arr and hasattr(arr, "delete"):
+        try:
+            arr.delete()
+        except Exception:
+            pass
+    return new_arr
+
+
 def _place_2d_base_weight(
     arr: jax.Array,
     *,
@@ -66,10 +81,10 @@ def _place_2d_base_weight(
 ) -> jax.Array:
     """Place a 2D base weight using FSDP (`P(axis, None)`) when divisible, else replicate."""
     if strategy == "fsdp" and arr.ndim == 2 and axis_size > 1 and (arr.shape[0] % axis_size == 0):
-        return jax.device_put(arr, fsdp_sharding)
+        return _move_and_free(arr, fsdp_sharding)
     if strategy == "fsdp" and arr.ndim == 2 and axis_size == 1:
-        return jax.device_put(arr, fsdp_sharding)
-    return jax.device_put(arr, replicated_sharding)
+        return _move_and_free(arr, fsdp_sharding)
+    return _move_and_free(arr, replicated_sharding)
 
 
 def _shard_linear_module(
@@ -159,11 +174,11 @@ def shard_model_params(
 
     # 1. Embeddings, Final Norm, and optional LM Head
     if hasattr(model, "embed_tokens"):
-        model.embed_tokens.embedding.value = jax.device_put(
+        model.embed_tokens.embedding.value = _move_and_free(
             model.embed_tokens.embedding.value, replicated_sharding
         )
     if hasattr(model, "norm"):
-        model.norm.weight.value = jax.device_put(
+        model.norm.weight.value = _move_and_free(
             model.norm.weight.value, replicated_sharding
         )
     if hasattr(model, "lm_head") and model.lm_head is not None:
@@ -209,12 +224,13 @@ def shard_model_params(
             sh = getattr(x, "sharding", None)
             if isinstance(sh, NamedSharding) and sh.mesh == mesh:
                 return x
-            return jax.device_put(x, replicated_sharding)
+            return _move_and_free(x, replicated_sharding)
         return x
 
     full_state = nnx.state(model)
     full_state = jax.tree_util.tree_map(_ensure_on_mesh, full_state)
     nnx.update(model, full_state)
+    gc.collect()
 
 
 __all__ = [
