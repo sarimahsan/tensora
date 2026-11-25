@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from tensora.lora.export import export_peft_adapter
 from tensora.lora.inject import ALL_LINEAR_MODULES, LoRAConfig, count_lora_parameters, inject_lora
 from tensora.model.loader import load_hf_weights
 from tensora.parallel.mesh import create_device_mesh
+from tensora.parallel.sharding import replicate_packed_batch, shard_model_params
 from tensora.parallel.trainer import ParallelTrainer
 from tensora.quant.int4 import quantize_lora_model_int4
 from tensora.quant.int8 import calibrate_smoothquant, quantize_lora_model_int8
@@ -139,15 +141,26 @@ def run_scaling_experiment(
     print(f"Total Steps    : {num_steps}")
     print("=" * 70)
 
-    # 1. Load weights
+    # 1. Load weights (stage on host CPU RAM for multi-chip runs so 7B BF16 / 14B FSDP
+    # never OOMs chip 0 before sharding across the mesh)
+    stage_ctx: Any = contextlib.nullcontext()
+    if num_devices > 1:
+        try:
+            cpu_devs = jax.devices("cpu")
+            if cpu_devs:
+                stage_ctx = jax.default_device(cpu_devs[0])
+        except RuntimeError:
+            pass
+
     print(f"\n1. Downloading and loading {model_id} (mode: {precision.upper()})...")
     t0 = time.perf_counter()
-    model = load_hf_weights(
-        model_id,
-        dtype=jnp.bfloat16,
-        param_dtype=jnp.bfloat16,
-        precision=precision,
-    )
+    with stage_ctx:
+        model = load_hf_weights(
+            model_id,
+            dtype=jnp.bfloat16,
+            param_dtype=jnp.bfloat16,
+            precision=precision,
+        )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     load_time = time.perf_counter() - t0
     print(f"Model loaded in {load_time:.1f}s.")
@@ -185,7 +198,8 @@ def run_scaling_experiment(
         init_mode=init_mode,
         use_dora=use_dora,
     )
-    inject_lora(model, lora_cfg)
+    with stage_ctx:
+        inject_lora(model, lora_cfg)
     lora_counts = count_lora_parameters(model)
     trainable_p = int(lora_counts.get("trainable", lora_counts.get("trainable_params", 0)))
     percent_p = float(lora_counts.get("percent_trainable", lora_counts.get("trainable_percent", 0.0)))
@@ -225,20 +239,41 @@ def run_scaling_experiment(
         else []
     )
 
+    # Resolve multi-chip mesh & strategy early so quantization/SmoothQuant can shard cleanly
+    mesh = create_device_mesh(axis_names=("data",)) if num_devices > 1 else None
+    if num_devices > 1:
+        if strategy == "auto":
+            chip_hbm_mb = float(plan.get("chip_hbm_gb", 16.0)) * 1024.0
+            est_peak_mb = float(plan.get("estimated_peak_hbm_mb", 0.0))
+            resolved_strategy = (
+                "fsdp"
+                if (precision.lower() == "bf16" or est_peak_mb > chip_hbm_mb * 0.55)
+                else "replicated"
+            )
+        else:
+            resolved_strategy = strategy
+    else:
+        resolved_strategy = "single"
+
     # 4. Apply Quantization if requested
     if precision.lower() == "int8":
         w_mode = "W8A8 Dynamic INT8xINT8 MXU" if act_quant else "W8A16 INT8"
         skip_msg = f" (skipping {act_quant_skip_modules})" if act_quant_skip_modules else ""
         print(f"\n4. {w_mode} Quantized Base Projections (50% memory cut){skip_msg}...")
-        quantized = quantize_lora_model_int8(
-            model,
-            quantize_all_linear=True,
-            compute_dtype=jnp.bfloat16,
-            act_quant=act_quant,
-            act_quant_skip_modules=act_quant_skip_modules,
-        )
+        with stage_ctx:
+            quantized = quantize_lora_model_int8(
+                model,
+                quantize_all_linear=True,
+                compute_dtype=jnp.bfloat16,
+                act_quant=act_quant,
+                act_quant_skip_modules=act_quant_skip_modules,
+            )
         num_linear_mods = len(quantized) if quantized else (len(model.layers) * 7)
         print(f"All {num_linear_mods} base linear projection modules active in {w_mode} precision!")
+
+        if mesh is not None:
+            with mesh:
+                shard_model_params(model, mesh, strategy=resolved_strategy, axis_name="data")
 
         if act_quant and not no_smoothquant:
             print(
@@ -248,7 +283,12 @@ def run_scaling_experiment(
                 jax.tree_util.tree_map(lambda x: x[:1], b)
                 for b in packed_batches[: min(4, len(packed_batches))]
             ]
-            cal_stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
+            if mesh is not None:
+                cal_batches = [replicate_packed_batch(b, mesh) for b in cal_batches]
+                with mesh:
+                    cal_stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
+            else:
+                cal_stats = calibrate_smoothquant(model, cal_batches, alpha=0.5)
             if cal_stats:
                 avg_sup = float(np.mean(list(cal_stats.values())))
                 print(
@@ -264,13 +304,14 @@ def run_scaling_experiment(
             else "INT4 NF4 (packed uint8 + fused dequant)"
         )
         print(f"\n4. Quantizing base linear projections to {q4_label} (75% memory cut)...")
-        quantized = quantize_lora_model_int4(
-            model,
-            group_size=64,
-            quant_type=quant_type,
-            quantize_all_linear=True,
-            compute_dtype=jnp.bfloat16,
-        )
+        with stage_ctx:
+            quantized = quantize_lora_model_int4(
+                model,
+                group_size=64,
+                quant_type=quant_type,
+                quantize_all_linear=True,
+                compute_dtype=jnp.bfloat16,
+            )
         print(f"Quantized {len(quantized)} linear projection modules to {q4_label} group-wise!")
         mem_quant = measure_model_memory(model)
         print(format_memory_report(mem_quant))
@@ -297,18 +338,7 @@ def run_scaling_experiment(
         grad_accum_steps=eff_grad_accum,
         lora_plus_ratio=lora_plus_ratio,
     )
-    if num_devices > 1:
-        mesh = create_device_mesh(axis_names=("data",))
-        if strategy == "auto":
-            chip_hbm_mb = float(plan.get("chip_hbm_gb", 16.0)) * 1024.0
-            est_peak_mb = float(plan.get("estimated_peak_hbm_mb", 0.0))
-            resolved_strategy = (
-                "fsdp"
-                if (precision.lower() == "bf16" or est_peak_mb > chip_hbm_mb * 0.55)
-                else "replicated"
-            )
-        else:
-            resolved_strategy = strategy
+    if mesh is not None:
         print(
             f"\n[Parallel] Activating {num_devices}-chip ParallelTrainer "
             f"(mesh=({num_devices},) 'data', strategy={resolved_strategy.upper()})."
@@ -322,7 +352,6 @@ def run_scaling_experiment(
             decode_buckets=DEFAULT_DECODE_BUCKETS,
         )
     else:
-        resolved_strategy = "single"
         trainer = Trainer(model, train_cfg, decode_buckets=DEFAULT_DECODE_BUCKETS)
 
     if resume_from:

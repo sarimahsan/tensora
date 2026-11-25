@@ -143,7 +143,7 @@ def test_fsdp_int8_qwen3_sharding_and_grad_accum_eval_contract() -> None:
     from tensora.quant.int8 import quantize_lora_model_int8
 
     cfg = ModelConfig(
-        architecture="qwen3",
+        model_type="qwen3",
         vocab_size=256,
         hidden_size=64,
         intermediate_size=128,
