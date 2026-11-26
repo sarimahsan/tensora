@@ -536,6 +536,61 @@ def run_scaling_experiment(
         merge=merge_export,
         verify=verify_export,
     )
+    if hasattr(tokenizer, "save_pretrained"):
+        try:
+            tokenizer.save_pretrained(str(out_dir))
+        except Exception as exc:
+            print(f"  [Warning] Could not save tokenizer to {out_dir}: {exc}")
+
+    # Write Hugging Face Hub-compatible PEFT Model Card (README.md)
+    val_summary = (
+        f"{pre_metrics['val_loss']:.4f} -> {post_val_metrics['val_loss']:.4f} "
+        f"(PPL {pre_metrics['perplexity']:.2f} -> {post_val_metrics['perplexity']:.2f})"
+        if ("val_loss" in pre_metrics and "val_loss" in post_val_metrics)
+        else "N/A"
+    )
+    card_lines = [
+        "---",
+        f"base_model: {model_id}",
+        "library_name: peft",
+        "tags:",
+        "- tensora",
+        "- lora",
+        "- tpu",
+        "- jax",
+        "---",
+        "",
+        f"# Tensora LoRA Adapter for `{model_id}`",
+        "",
+        "Fine-tuned with [Tensora](https://github.com/sarimahsan/TPUTune) (compile-once JAX/Flax NNX LoRA/QLoRA engine for Cloud TPU).",
+        "",
+        "## Training Summary",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Base Model** | `{model_id}` |",
+        f"| **Dataset** | `{dataset}` |",
+        f"| **Precision / Mode** | `{' + '.join(mode_tags)}` |",
+        f"| **Hardware** | `{num_devices}x {device_kind}` (`strategy={resolved_strategy}`) |",
+        f"| **LoRA Config** | `r={lora_r}`, `alpha={lora_alpha}`, `init={init_mode}`, `dora={use_dora}`, `targets={resolved_targets}` |",
+        f"| **Steps & Batch** | `{num_steps}` steps, `batch={effective_batch_size} x seq_len={seq_len} x grad_accum={eff_grad_accum}` |",
+        f"| **Held-Out Val Loss** | {val_summary} |",
+        f"| **Throughput / MFU** | `{avg_tok_s:.1f} tok/s/chip` (`{perf_cost['mfu_percent']:.2f}%` MFU) |",
+        "",
+        "## Usage (PyTorch / Hugging Face PEFT)",
+        "",
+        "```python",
+        "from transformers import AutoModelForCausalLM, AutoTokenizer",
+        "from peft import PeftModel",
+        "",
+        f'base = AutoModelForCausalLM.from_pretrained("{model_id}", torch_dtype="auto", device_map="auto")',
+        f'tokenizer = AutoTokenizer.from_pretrained("{out_dir.as_posix()}")',
+        f'model = PeftModel.from_pretrained(base, "{out_dir.as_posix()}")',
+        "```",
+        "",
+    ]
+    (out_dir / "README.md").write_text("\n".join(card_lines), encoding="utf-8")
+    print(f"Saved tokenizer + Hugging Face model card ({out_dir / 'README.md'}).")
     if save_ckpt_dir:
         ckpt_path = save_trainer_checkpoint(
             trainer,
