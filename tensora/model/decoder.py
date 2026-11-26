@@ -332,6 +332,17 @@ class CausalLM(nnx.Module):
         batch_size, seq_len = input_ids.shape
         hidden_states = self.embed_tokens(input_ids)
 
+        act_sharding = None
+        s_mesh = getattr(self, "_sharding_mesh", None)
+        s_axis = getattr(self, "_sharding_axis", "data")
+        if s_mesh is not None and s_axis in s_mesh.shape:
+            axis_size = int(s_mesh.shape[s_axis])
+            if axis_size > 1 and (batch_size % axis_size == 0):
+                from jax.sharding import NamedSharding, PartitionSpec as P
+
+                act_sharding = NamedSharding(s_mesh, P(s_axis, None, None))
+                hidden_states = jax.lax.with_sharding_constraint(hidden_states, act_sharding)
+
         pos_ids = self._resolve_positions(
             batch_size=batch_size,
             seq_len=seq_len,
@@ -357,6 +368,8 @@ class CausalLM(nnx.Module):
                     sin=sin,
                     segment_ids=segment_ids,
                 )
+            if act_sharding is not None:
+                hidden_states = jax.lax.with_sharding_constraint(hidden_states, act_sharding)
 
         return self.norm(hidden_states)
 

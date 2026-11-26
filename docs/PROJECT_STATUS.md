@@ -1,6 +1,7 @@
 # Tensora — What We Are Building & Where We Are
 
-**Last updated:** 2026-11-13  
+**Last updated:** 2026-11-25  
+**Version:** `v1.0.0` (Ready to tag)  
 **Repository:** `TPUTune` (`tensora`)  
 **Target Hardware:** Google Cloud TPU (`v5e` / `v6e`, single-chip and multi-chip)
 
@@ -58,20 +59,16 @@ The core goal is to make a Cloud TPU fine-tuning run behave with the reliability
 | **Qwen/Qwen2.5-3B** | BF16 + LoRA | 512 | 5,887.93 MB | 124.5 ms (~4,112 tok/s/chip) | 9.24% (18.2 BF16 TFLOPs) | Alpaca val: 1.4940 -> 1.4490; SQL: 0% -> 100% |
 | **Qwen/Qwen2.5-3B** | INT8 + W8A8-MXU + LoRA | 512 | 3,241.93 MB | 127.8 ms (~4,007 tok/s/chip) | 9.29% (36.5 INT8 TOPS) | Alpaca val: 1.4940 -> 1.4532; SQL: 0% -> 100% |
 | **Qwen/Qwen3-4B** | INT8 + W8A8-MXU + SmoothQuant | 512 | 4,337.19 MB | 192.4 ms avg (2,660.6 tok/s/chip) | 14.89% (58.5 / 393 INT8 TOPS) | Alpaca val: **1.8908 -> 1.4853** (PPL 6.62 -> 4.42) |
-| **Qwen/Qwen2.5-7B** | INT8 + W8A8-MXU + SmoothQuant (10 / 50 steps) | 512 | 7,941.99 MB | 185.7–188.7 ms (2,714–2,757 tok/s/chip) | 27.21%–27.64% (106.9–108.6 / 393 INT8 TOPS) | 50-step train loss (3-step): 0.8554 -> 0.6857; \$0.1209–\$0.1228 / 1M tok |
+| **Qwen/Qwen2.5-7B** | INT8 + W8A8-MXU + SmoothQuant (`grad_accum=1`) | 512 | 7,941.99 MB | 185.7–188.7 ms (2,714–2,757 tok/s/chip) | 27.21%–27.64% (106.9–108.6 / 393 INT8 TOPS) | 50-step Alpaca train loss: 0.8554 -> 0.6857; \$0.1209–\$0.1228 / 1M tok |
+| **Qwen/Qwen2.5-7B** | INT8 + W8A8-MXU + SmoothQuant (`grad_accum=4`) | 2,048 eff. | 7,941.99 MB | 612.0–613.8 ms (**3,336.8–3,346.6 tok/s/chip**) | **33.45%–33.55%** (131.4–131.8 / 393 INT8 TOPS) | SQL val: **0.4719 -> 0.1809 -> 0.1383** (PPL 1.60 -> 1.15, exact step-5 resume); **\$0.0996 / 1M tok** (\$0.0299 spot) |
+| **Qwen/Qwen2.5-7B** | INT8 + W8A8-MXU No-SmoothQuant (`grad_accum=4`) | 2,048 eff. | 7,939.83 MB | 656.8 ms avg (3,118.0 tok/s/chip) | 31.25% (122.8 / 393 INT8 TOPS) | SQL val: 0.4968 -> 0.1558 (PPL 1.64 -> 1.17); \$0.1069 / 1M tok |
 
-All live runs above passed the **Compile-Once Contract (`[PASS]`)**.
+All live runs above passed the **Compile-Once Contract (`[PASS]`)**, and **`68/68` pytest tests PASSED** on real **8-chip Cloud TPU v5e-8**.
 
 ---
 
-## 3. Next Steps
+## 3. Release Status & v2 Roadmap
 
-1. **Confirm Full Test Suite (`67/67`)** on TPU VM after the PiSSA buffer-copy fix (`!git pull && pytest -v`).
-2. **Optional v5e-1 Feature Smoke Run**: Verify `--grad-accum-steps 4` + `--save-ckpt-dir` / `--resume-from` on `Qwen/Qwen2.5-7B`.
-3. **TPU v6e-1 (32 GB HBM) Benchmarks**:
-   - `Qwen/Qwen2.5-3B` (INT8 + W8A8)
-   - `Qwen/Qwen2.5-7B` (BF16 — requires 32 GB HBM)
-   - `Qwen/Qwen2.5-7B` (INT8 + W8A8)
-4. **Update Primary Docs**: Record all verified v5e-1 and v6e-1 numbers into [`README.md`](../README.md) and [`docs/TENSORA_OVERVIEW.md`](TENSORA_OVERVIEW.md).
-5. **Next High-ROI Additions** (detailed in [`docs/HIGH_ROI_ROADMAP.md`](HIGH_ROI_ROADMAP.md)): Multi-chip / multi-host FSDP live benchmarks, DPO/GRPO alignment trainers, and v6e kernel tuning.
+- **`v1.0.0` Ready:** All v1 engineering goals, tests (`68/68`), single-chip scaling benchmarks (`3B` → `4B Qwen3` → `7B` at `33.55%` INT8 MFU and `< $0.10 / 1M` tokens), SmoothQuant ablation, and exact checkpoint resume are verified and documented in [`README.md`](../README.md).
+- **`v2.x` Expansion Tracks** (detailed in [`docs/TENSORA_EXPANSION_ROADMAP.md`](TENSORA_EXPANSION_ROADMAP.md) & [`docs/HIGH_ROI_ROADMAP.md`](HIGH_ROI_ROADMAP.md)): Zero-extra-HBM DPO/SimPO/GRPO alignment, TPU v6e-1 & multi-chip pod benchmarks, Pallas TPU Splash Attention, and Gemma 2/3 + MoE support.
 

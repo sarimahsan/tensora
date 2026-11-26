@@ -23,23 +23,37 @@ Tensora addresses these pain points with checkable guarantees:
 
 ---
 
-## Measured Cloud TPU v5e Results
+## Measured Cloud TPU v5e Results (v1.0.0)
 
-Fine-tuning **`Qwen/Qwen2.5-3B`** on Google Cloud TPU v5e (single chip, 16 GB HBM, sequence length 512):
+All runs below were measured on a **single Google Cloud TPU v5e-1 chip (16 GB HBM)** with sequence length `512`, LoRA rank `r=16` on all 7 linear projections, and **`[PASS]`** on the Compile-Once Contract (`1/1` train, `1/1` eval). Full `68/68` unit & integration tests also pass on **8-chip Cloud TPU v5e-8**.
 
-| Metric | INT8 Base + W8A8 MXU + LoRA (All 7 Linears) | BF16 Base + LoRA (All 7 Linears) |
-| :--- | :--- | :--- |
-| **Trainable LoRA Parameters** | 29,933,568 (0.960%) | 29,933,568 (0.960%) |
-| **Model Footprint in HBM** | **3,241.93 MB** (44.9% memory cut) | 5,887.93 MB |
-| **Estimated Peak HBM** | **5,577.3 MB / 16,384 MB (34.0%)** | ~8,220 MB / 16,384 MB |
-| **Compile-Once Contract** | **PASS** (1 train, 1 eval, 1 decode bucket) | **PASS** |
-| **Step 1 Cold Compile** | 102.1s (MISS, written to cache) | 88.4s |
-| **Step 1 Cached Warmup** | **8.05s** (13x faster `HIT`) | 7.9s |
-| **Steady Step Time** | 127.8 ms (~4,007 tok/s/chip) | 124.5 ms (~4,112 tok/s/chip) |
-| **Achieved Compute** | **36.5 INT8 TOPS** (9.29% MFU) | 18.2 BF16 TFLOPs (9.24% MFU) |
-| **Alpaca Validation Loss** | 1.4940 $\rightarrow$ 1.4532 (PPL: 4.45 $\rightarrow$ 4.28) | 1.4940 $\rightarrow$ 1.4490 |
-| **Text-to-SQL Syntax Accuracy** | **0.0% $\rightarrow$ 100.0%** (0/10 $\rightarrow$ 10/10) | 0.0% $\rightarrow$ 100.0% |
-| **HF/PEFT Parity (Cosine Sim)** | **0.99993** (PyTorch CPU verification) | **0.99998** |
+### 1. Scaling Across Models (`3B` → `4B Qwen3` → `7B` in 16 GB HBM)
+
+| Model | Precision / Mode | Grad Accum (`tok/step`) | Model Footprint | Steady Throughput | Hardware MFU | Cost / 1M Tokens (On-Demand / Spot) | Validation / Task Result |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Qwen/Qwen2.5-3B`** | BF16 + LoRA | 1 (512) | 5,887.9 MB | ~4,112 tok/s/chip | 9.24% (18.2 BF16 TFLOPs) | — | Alpaca val `1.4940 → 1.4490`; SQL `0% → 100%` |
+| **`Qwen/Qwen2.5-3B`** | INT8 + W8A8 MXU | 1 (512) | **3,241.9 MB** (-44.9%) | ~4,007 tok/s/chip | 9.29% (36.5 INT8 TOPS) | — | Alpaca val `1.4940 → 1.4532`; SQL `0% → 100%`; PEFT cosine `0.99993` |
+| **`Qwen/Qwen3-4B`** *(qk_norm)* | INT8 + W8A8 + SmoothQuant | 1 (512) | **4,337.2 MB** (-44.0%) | 2,660.6 tok/s/chip | 14.89% (58.5 / 393 INT8 TOPS) | \$0.1253 / \$0.0376 | Alpaca val **`1.8908 → 1.4853`** (PPL `6.62 → 4.42`) |
+| **`Qwen/Qwen2.5-7B`** | INT8 + W8A8 + SmoothQuant | 1 (512) | **7,942.0 MB** (-45.6%) | 2,714–2,757 tok/s/chip | 27.21%–27.64% (106.9–108.6 TOPS) | \$0.1209 / \$0.0363 | 50-step Alpaca train loss (3-step) `0.8554 → 0.6857` |
+| **`Qwen/Qwen2.5-7B`** | INT8 + W8A8 + SmoothQuant | **4 (2,048)** | **7,942.0 MB** (-45.6%) | **3,346.6 tok/s/chip** | **33.55% (131.8 / 393 INT8 TOPS)** | **\$0.0996 / \$0.0299** | SQL val **`0.4719 → 0.1809 → 0.1383`** (PPL `1.60 → 1.15`, exact step-5 resume) |
+
+### 2. SmoothQuant Ablation (`Qwen/Qwen2.5-7B`, SQL, `grad_accum=4`, TPU v5e-1)
+
+| Variant | Step-0 Val Loss (PPL) | Step-5 Val Loss (PPL) | Avg Steady Throughput | Hardware MFU | Compile-Once |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **INT8 + W8A8 (No SmoothQuant)** | 0.4968 (1.64) | 0.1558 (1.17) | 3,118.0 tok/s/chip | 31.25% | **PASS** (`1/1`) |
+| **INT8 + W8A8 + SmoothQuant (`3.4×` outlier cut)** | **0.4719 (1.60)** | 0.1809 → **0.1383** *(step 10)* | **3,336.8–3,346.6 tok/s/chip** | **33.45%–33.55%** | **PASS** (`1/1`) |
+
+---
+
+## Supported Models & Current Limitations
+
+- **Supported Architectures:** Pre-norm GQA + RoPE + SwiGLU dense decoders parsed dynamically from HF `config.json` — **Llama 2/3/3.1/3.2**, **Qwen2/2.5**, **Qwen3** (`qk_norm` + explicit `head_dim`), and **Mistral**.
+- **Current v1 Limitations:**
+  - **Dense decoders & SFT only in v1** (Gemma 2/3, MoE, and zero-extra-HBM DPO/SimPO/GRPO are scheduled for v2; see [`docs/TENSORA_EXPANSION_ROADMAP.md`](docs/TENSORA_EXPANSION_ROADMAP.md)).
+  - **INT4 / NF4** provides weight compression with fused dequant to BF16 (not native INT4 systolic compute); **INT8 W8A8** executes natively on the TPU INT8 MXU.
+  - **Attention kernel** uses portable XLA `lax.scan` tiling (`O(S)` memory across CPU & TPU); custom Pallas TPU Splash Attention for `2K–4K+` context lengths is planned for v2.
+  - **Multi-chip** supports single-host 1D `"data"` mesh (`--strategy replicated|fsdp`) and passes all `68/68` tests on 8-chip TPU v5e-8; multi-host pod scaling (`v5e-16+`) is planned for v2.
 
 ---
 
@@ -77,18 +91,30 @@ python3 -m tensora plan \
     --seq-len 512
 ```
 
-### 2. Fine-Tuning with Verified PEFT Export
-Run fine-tuning on Cloud TPU with automated loss-mask preview, compilation contract reporting, and round-trip verification:
+### 2. Fine-Tuning with Grad Accumulation, Resumable Checkpoints & Verified PEFT Export
+Run fine-tuning on Cloud TPU with automated loss-mask preview, `lax.scan` microbatch gradient accumulation, resumable optimizer checkpoints, compilation contract reporting, and round-trip verification:
 ```bash
 python3 -m tensora train \
-    --model Qwen/Qwen2.5-3B \
-    --dataset alpaca \
+    --model Qwen/Qwen2.5-7B \
+    --dataset sql \
     --precision int8 \
     --w8a8 \
-    --steps 30 \
-    --eval-samples 5 \
+    --grad-accum-steps 4 \
+    --steps 10 \
+    --eval-samples 0 \
+    --save-ckpt-dir checkpoints/qwen7b \
     --verify \
     --kill-stale
+
+# Resume deterministically from the latest saved step (restores LoRA + AdamW state)
+python3 -m tensora train \
+    --model Qwen/Qwen2.5-7B \
+    --dataset sql \
+    --precision int8 \
+    --w8a8 \
+    --grad-accum-steps 4 \
+    --steps 10 \
+    --resume-from checkpoints/qwen7b
 ```
 
 ### 3. Standalone Evaluation

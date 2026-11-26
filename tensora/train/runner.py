@@ -165,7 +165,10 @@ def run_scaling_experiment(
             param_dtype=jnp.bfloat16,
             precision=precision,
         )
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
     load_time = time.perf_counter() - t0
     print(f"Model loaded in {load_time:.1f}s.")
 

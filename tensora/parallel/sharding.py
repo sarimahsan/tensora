@@ -230,6 +230,11 @@ def shard_model_params(
     full_state = nnx.state(model)
     full_state = jax.tree_util.tree_map(_ensure_on_mesh, full_state)
     nnx.update(model, full_state)
+
+    # Record active mesh on model so forward_hidden pins per-layer activation sharding
+    num_devs = len(mesh.devices.reshape(-1))
+    model._sharding_mesh = mesh if num_devs > 1 else None  # type: ignore[attr-defined]
+    model._sharding_axis = axis_name  # type: ignore[attr-defined]
     gc.collect()
 
 

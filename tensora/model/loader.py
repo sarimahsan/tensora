@@ -463,10 +463,17 @@ def load_hf_weights(
     if not path.exists():
         from huggingface_hub import snapshot_download
 
-        local_dir = snapshot_download(
-            repo_id=str(model_or_path),
-            allow_patterns=["*.json", "*.safetensors"],
-        )
+        try:
+            local_dir = snapshot_download(
+                repo_id=str(model_or_path),
+                allow_patterns=["*.json", "*.safetensors"],
+                local_files_only=True,
+            )
+        except Exception:
+            local_dir = snapshot_download(
+                repo_id=str(model_or_path),
+                allow_patterns=["*.json", "*.safetensors"],
+            )
         path = Path(local_dir)
 
     if config is None:
