@@ -55,11 +55,15 @@ def _replicate_for_pmap(tree: Any, devices: list[Any]) -> Any:
 
 
 def _unreplicate_from_pmap(tree: Any) -> Any:
-    """Extract slice 0 from every replicated pmap array leaf."""
-    return jax.tree_util.tree_map(
-        lambda x: x[0] if isinstance(x, jax.Array) else x,
-        tree,
-    )
+    """Extract single-device (chip 0) array from every replicated pmap array leaf."""
+    def _first(x: Any) -> Any:
+        if isinstance(x, jax.Array):
+            if getattr(x, "addressable_shards", None):
+                return jnp.squeeze(x.addressable_shards[0].data, axis=0)
+            return x[0]
+        return x
+
+    return jax.tree_util.tree_map(_first, tree)
 
 
 class ParallelTrainer(Trainer):
