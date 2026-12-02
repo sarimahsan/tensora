@@ -526,6 +526,8 @@ def run_scaling_experiment(
     trainer.verify_compile_contract(strict=True)
 
     # 10. Export Adapter (+ optional --merge and --verify)
+    if hasattr(trainer, "_sync_pmap_to_model"):
+        trainer._sync_pmap_to_model()
     out_dir = Path(export_dir)
     print(f"\n8. Exporting PEFT Adapter to {out_dir}...")
     export_peft_adapter(
@@ -538,6 +540,8 @@ def run_scaling_experiment(
     )
     if hasattr(tokenizer, "save_pretrained"):
         try:
+            if hasattr(tokenizer, "init_kwargs") and isinstance(tokenizer.init_kwargs, dict):
+                tokenizer.init_kwargs.pop("local_files_only", None)
             tokenizer.save_pretrained(str(out_dir))
         except Exception as exc:
             print(f"  [Warning] Could not save tokenizer to {out_dir}: {exc}")
