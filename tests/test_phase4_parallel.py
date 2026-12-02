@@ -196,3 +196,35 @@ def test_fsdp_int8_qwen3_sharding_and_grad_accum_eval_contract() -> None:
     assert contract["eval_compiles"] == 1
 
 
+def test_scanned_layers_exact_loss_and_grad_parity() -> None:
+    """`use_scanned_layers=True` via lax.scan must match unrolled forward_hidden + backward."""
+    from tensora.data.packer import PackedBatch
+    from tensora.lora.layer import LoRAParam
+    from tensora.train.trainer import compute_loss
+
+    cfg = MODEL_PRESETS["tiny-qwen2"]
+    m_unrolled = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, gradient_checkpointing=True, rngs=nnx.Rngs(3))
+    m_scanned = CausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, gradient_checkpointing=True, rngs=nnx.Rngs(3))
+    lora_cfg = LoRAConfig(r=4, lora_alpha=8.0, target_modules=["q_proj", "v_proj"])
+    inject_lora(m_unrolled, lora_cfg, rngs=nnx.Rngs(9))
+    inject_lora(m_scanned, lora_cfg, rngs=nnx.Rngs(9))
+    m_scanned.use_scanned_layers = True  # type: ignore[attr-defined]
+
+    batch = PackedBatch(
+        input_ids=jnp.asarray([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=jnp.int32),
+        labels=jnp.asarray([[-100, -100, 3, 4, 5, 6, 7, 8]], dtype=jnp.int32),
+        segment_ids=jnp.ones((1, 8), dtype=jnp.int32),
+        loss_mask=jnp.asarray([[0, 0, 1, 1, 1, 1, 1, 1]], dtype=jnp.float32),
+    )
+
+    g1, l1, f1 = nnx.split(m_unrolled, LoRAParam, ...)
+    g2, l2, f2 = nnx.split(m_scanned, LoRAParam, ...)
+    loss_1, grads_1 = jax.value_and_grad(lambda ls: compute_loss(nnx.merge(g1, ls, f1), batch))(l1)
+    loss_2, grads_2 = jax.value_and_grad(lambda ls: compute_loss(nnx.merge(g2, ls, f2), batch))(l2)
+
+    np.testing.assert_allclose(float(loss_1), float(loss_2), atol=1e-5)
+    for ga, gb in zip(jax.tree_util.tree_leaves(grads_1), jax.tree_util.tree_leaves(grads_2)):
+        np.testing.assert_allclose(np.asarray(ga), np.asarray(gb), atol=1e-5)
+
+
+

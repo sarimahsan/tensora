@@ -352,6 +352,30 @@ class CausalLM(nnx.Module):
         )
         cos, sin = compute_rope_cos_sin(pos_ids, self._inv_freq, dtype=hidden_states.dtype)
 
+        if getattr(self, "use_scanned_layers", False) and len(self.layers) >= 2:
+            layer_gdef = nnx.graphdef(self.layers[0])
+            layer_states = [nnx.state(l) for l in self.layers]
+            t0_def = jax.tree_util.tree_structure(layer_states[0])
+            if all(jax.tree_util.tree_structure(s) == t0_def for s in layer_states[1:]):
+                stacked_state = jax.tree_util.tree_map(
+                    lambda *xs: jnp.stack(xs, axis=0), *layer_states
+                )
+
+                def _scan_layer(h: jax.Array, l_state: Any) -> tuple[jax.Array, None]:
+                    layer_view = nnx.merge(layer_gdef, l_state)
+                    h_next, _ = layer_view(h, cos=cos, sin=sin, segment_ids=segment_ids)
+                    if act_sharding is not None:
+                        h_next = jax.lax.with_sharding_constraint(h_next, act_sharding)
+                    return h_next, None
+
+                step_body = (
+                    jax.checkpoint(_scan_layer)
+                    if self.gradient_checkpointing
+                    else _scan_layer
+                )
+                hidden_states, _ = jax.lax.scan(step_body, hidden_states, stacked_state)
+                return self.norm(hidden_states)
+
         for layer in self.layers:
             if self.gradient_checkpointing:
                 hidden_states = _remat_layer_forward(
