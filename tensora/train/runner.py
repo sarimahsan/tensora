@@ -278,7 +278,7 @@ def run_scaling_experiment(
         num_linear_mods = len(quantized) if quantized else (len(model.layers) * 7)
         print(f"All {num_linear_mods} base linear projection modules active in {w_mode} precision!")
 
-        if mesh is not None:
+        if mesh is not None and (resolved_strategy != "replicated" or (act_quant and not no_smoothquant)):
             with mesh:
                 shard_model_params(model, mesh, strategy=resolved_strategy, axis_name="data")
 
@@ -345,6 +345,11 @@ def run_scaling_experiment(
         grad_accum_steps=eff_grad_accum,
         lora_plus_ratio=lora_plus_ratio,
     )
+    if num_devices > 1 and seq_len <= 512:
+        # At seq_len <= 512 (1/chip), dense GQA attention is only ~8 MB and avoids 36 nested
+        # FlashAttention lax.scan loops inside XLA multi-chip compilation.
+        model.flash_attention_disable()
+
     if mesh is not None:
         print(
             f"\n[Parallel] Activating {num_devices}-chip ParallelTrainer "

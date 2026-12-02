@@ -10,6 +10,7 @@ from flax import nnx
 import jax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import jax.numpy as jnp
+import numpy as np
 import optax
 
 from tensora.data.packer import PackedBatch
@@ -38,10 +39,16 @@ def _replicate_for_pmap(tree: Any, devices: list[Any]) -> Any:
 
     def _rep(x: Any) -> Any:
         if isinstance(x, jax.Array):
-            # Avoid duplicating 8x in host RAM: place 1 copy per device and wrap as (n, *shape)
-            base = jax.device_get(x) if len(x.devices()) > 1 else x
-            per_dev = [jax.device_put(base, d)[None, ...] for d in devices]
-            return jax.make_array_from_single_device_arrays((n, *x.shape), sharding, per_dev)
+            # Expand leading axis in host NumPy (zero XLA op dispatch!) and DMA directly to each chip
+            arr_np = np.expand_dims(np.asarray(jax.device_get(x)), axis=0)
+            per_dev = [jax.device_put(arr_np, d) for d in devices]
+            out = jax.make_array_from_single_device_arrays((n, *x.shape), sharding, per_dev)
+            if hasattr(x, "delete"):
+                try:
+                    x.delete()
+                except Exception:
+                    pass
+            return out
         return x
 
     return jax.tree_util.tree_map(_rep, tree)
@@ -101,6 +108,9 @@ class ParallelTrainer(Trainer):
         self._pmap_lora_state = _replicate_for_pmap(lora_state, self._devices)
         self._pmap_frozen_state = _replicate_for_pmap(frozen_state, self._devices)
         self._pmap_opt_state = _replicate_for_pmap(self.opt_state, self._devices)
+        import gc as _gc
+
+        _gc.collect()
 
         graphdef = self._graphdef
         axis_name = self.data_axis
@@ -275,7 +285,7 @@ class ParallelTrainer(Trainer):
             )
         per_dev = batch.batch_size // n
         return jax.tree_util.tree_map(
-            lambda x: jnp.reshape(x, (n, per_dev, *x.shape[1:])),
+            lambda x: np.reshape(np.asarray(x), (n, per_dev, *x.shape[1:])),
             batch,
         )
 
