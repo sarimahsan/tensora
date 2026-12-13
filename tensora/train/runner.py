@@ -571,7 +571,7 @@ def run_scaling_experiment(
         "",
         f"# Tensora LoRA Adapter for `{model_id}`",
         "",
-        "Fine-tuned with [Tensora](https://github.com/sarimahsan/TPUTune) (compile-once JAX/Flax NNX LoRA/QLoRA engine for Cloud TPU).",
+        "Fine-tuned with [Tensora](https://github.com/sarimahsan/tensora) (compile-once JAX/Flax NNX LoRA/QLoRA engine for Cloud TPU).",
         "",
         "## Training Summary",
         "",

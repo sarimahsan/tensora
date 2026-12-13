@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://sarimahsan.github.io/TPUTune/documentation/"><strong>Documentation</strong></a> &middot;
+  <a href="https://sarimahsan.github.io/tensora/documentation/"><strong>Documentation</strong></a> &middot;
   <a href="#measured-cloud-tpu-v5e-results-v100"><strong>Benchmarks</strong></a> &middot;
   <a href="#architecture-overview"><strong>Architecture</strong></a> &middot;
   <a href="CHANGELOG.md"><strong>Changelog</strong></a> &middot;
@@ -133,7 +133,7 @@ All installation steps, CLI subcommands (`doctor`, `plan`, `train`, `eval`, `exp
 
 | Resource | Description |
 | :--- | :--- |
-| **[Interactive Documentation Site](https://sarimahsan.github.io/TPUTune/documentation/)** | Full vLLM/PyTorch-style docs portal (Quickstart, Quantization, PEFT, Multi-Chip FSDP/DP, CLI & Python API Reference, Benchmarks). |
+| **[Interactive Documentation Site](https://sarimahsan.github.io/tensora/documentation/)** | Full vLLM/PyTorch-style docs portal (Quickstart, Quantization, PEFT, Multi-Chip FSDP/DP, CLI & Python API Reference, Benchmarks). |
 | **[Technical Overview & Architecture](docs/TENSORA_OVERVIEW.md)** | Deep dive into memory accounting, compile-once instrumentation, and TPU MXU quantization design. |
 | **[v2 Expansion Roadmap](docs/TENSORA_EXPANSION_ROADMAP.md)** | Planned v2 tracks: Zero-Extra-HBM DPO/SimPO/GRPO, Pallas Splash Attention, Gemma 2/3 & MoE. |
 | **[Changelog](CHANGELOG.md)** | Release notes for `v1.0.0`. |

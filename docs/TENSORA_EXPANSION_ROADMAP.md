@@ -1,6 +1,6 @@
 # Tensora — v2 Expansion Features & Technical Roadmap
 
-**Project:** Tensora (`TPUTune`)  
+**Project:** Tensora (`tensora`)  
 **Target Hardware:** Google Cloud TPU (`v5e` / `v6e`)  
 **Updated:** 2026-11-21
 

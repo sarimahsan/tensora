@@ -50,8 +50,8 @@ window.TENSORA_DOCS = [
           </ul>
 
           <h2 id="install-from-source">Install from Source</h2>
-          <div class="code-wrap"><div class="code-header"><span>bash</span><button class="copy-btn">Copy</button></div><pre><code>git clone https://github.com/sarimahsan/TPUTune.git
-cd TPUTune
+          <div class="code-wrap"><div class="code-header"><span>bash</span><button class="copy-btn">Copy</button></div><pre><code>git clone https://github.com/sarimahsan/tensora.git
+cd tensora
 pip install -e . "peft>=0.10.0" datasets psutil</code></pre></div>
 
           <h2 id="run-doctor">Run Environment Doctor</h2>

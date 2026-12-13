@@ -69,7 +69,7 @@ To prevent XLA recompilations without wasting HBM on padding tokens, Tensora imp
   $$\text{Mask}_{i, j} = (i \ge j) \land (\text{segment\_id}_i == \text{segment\_id}_j) \land (\text{segment\_id}_i \ne 0)$$
   This guarantees that tokens in example 2 cannot attend to tokens in example 1, eliminating cross-sample contamination.
 - **Rotary Position Resets**: Position IDs are reset to $0$ at each segment boundary, ensuring positional encodings reflect the true token offset within its respective conversation rather than its arbitrary index inside the packed buffer.
-- **Packed-vs-Unpacked Loss Equivalence Proof**: To verify that segment masking introduces zero attention contamination or position bias, Tensora includes an exact equivalence test ([`tests/test_packing_equivalence.py`](file:///d:/TPUTune/tests/test_packing_equivalence.py)). It runs independent sequences $X_1$ and $X_2$ in isolation, records their individual cross-entropy losses $\mathcal{L}(X_1)$ and $\mathcal{L}(X_2)$, and then packs them into a single buffer $[X_1, X_2]$ with segment IDs. The packed execution matches the token-weighted combined loss of the isolated runs to within floating-point epsilon ($|\mathcal{L}_{\text{packed}} - \mathcal{L}_{\text{isolated}}| < 10^{-5}$), mathematically demonstrating zero cross-boundary attention leakage.
+- **Packed-vs-Unpacked Loss Equivalence Proof**: To verify that segment masking introduces zero attention contamination or position bias, Tensora includes an exact equivalence test ([`tests/test_packing_equivalence.py`](../tests/test_packing_equivalence.py)). It runs independent sequences $X_1$ and $X_2$ in isolation, records their individual cross-entropy losses $\mathcal{L}(X_1)$ and $\mathcal{L}(X_2)$, and then packs them into a single buffer $[X_1, X_2]$ with segment IDs. The packed execution matches the token-weighted combined loss of the isolated runs to within floating-point epsilon ($|\mathcal{L}_{\text{packed}} - \mathcal{L}_{\text{isolated}}| < 10^{-5}$), mathematically demonstrating zero cross-boundary attention leakage.
 
 ### 2.2 Enforced Compile-Once Contract & Persistent Compilation Cache
 Tensora treats compilation overhead as an inspectable engineering contract:
@@ -327,11 +327,11 @@ In accordance with Tensora's commitment to documentation integrity and disciplin
 ## 8. Naming, License & Open Source Availability
 
 ### 8.1 Repository Naming & Package Identity
-- **Repository Name**: `TPUTune` (`https://github.com/sarimahsan/TPUTune.git`) — The project repository name.
+- **Repository Name**: `tensora` (`https://github.com/sarimahsan/tensora.git`) — The project repository name.
 - **Python Package & CLI**: `tensora` (`import tensora`, `python -m tensora`, or `tensora <cmd>`) — The official package identity published across all imports, configs, and CLI entry points.
 
 ### 8.2 License
 Tensora is released under the **Apache-2.0** open-source license. Contributions, benchmarks, and issue reports are maintained in the project repository:
-- **Repository**: [https://github.com/sarimahsan/TPUTune.git](https://github.com/sarimahsan/TPUTune.git)
+- **Repository**: [https://github.com/sarimahsan/tensora.git](https://github.com/sarimahsan/tensora.git)
 - **Primary Package**: `tensora`
 

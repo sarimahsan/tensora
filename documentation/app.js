@@ -111,7 +111,7 @@
       </div>
       <footer class="doc-footer">
         <span>Built by <a href="https://github.com/sarimahsan" target="_blank" rel="noopener"><strong>Sarim Ahsan</strong></a> &middot; Tensora v1.0.0 &middot; Apache-2.0</span>
-        <a href="https://github.com/sarimahsan/TPUTune" target="_blank" rel="noopener">View source on GitHub &rarr;</a>
+        <a href="https://github.com/sarimahsan/tensora" target="_blank" rel="noopener">View source on GitHub &rarr;</a>
       </footer>`;
 
     contentEl.innerHTML = `
