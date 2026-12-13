@@ -5,10 +5,43 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tensora"
 version = "1.0.0"
-description = "A memory-efficient, recompile-free LoRA/QLoRA fine-tuning engine for TPU, with GPU-compatible adapter export."
+description = "A memory-efficient, compile-once LoRA/QLoRA fine-tuning engine for Cloud TPU, with verified GPU/PEFT-compatible adapter export."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+authors = [
+    { name = "Sarim Ahsan" },
+]
+keywords = [
+    "tpu",
+    "jax",
+    "flax",
+    "nnx",
+    "lora",
+    "qlora",
+    "peft",
+    "llm",
+    "fine-tuning",
+    "quantization",
+    "smoothquant",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/sarimahsan/TPUTune"
+Repository = "https://github.com/sarimahsan/TPUTune"
+Issues = "https://github.com/sarimahsan/TPUTune/issues"
 dependencies = [
     "jax>=0.4.30",
     "flax>=0.10.0,<0.11.0",

@@ -32,17 +32,22 @@ def _mesh_ctx(mesh: Mesh) -> Any:
 
 
 def _replicate_for_pmap(tree: Any, devices: list[Any]) -> Any:
-    """Replicate every JAX array leaf across `devices` with leading axis `len(devices)`."""
+    """Replicate every JAX array leaf across `devices` with native `PmapSharding` (0 Step-2 recompile)."""
     n = len(devices)
     pmap_mesh = Mesh(devices, ("_pmap",))
-    sharding = NamedSharding(pmap_mesh, P("_pmap"))
+    fallback_sharding = NamedSharding(pmap_mesh, P("_pmap"))
 
     def _rep(x: Any) -> Any:
         if isinstance(x, jax.Array):
             # Expand leading axis in host NumPy (zero XLA op dispatch!) and DMA directly to each chip
             arr_np = np.expand_dims(np.asarray(jax.device_get(x)), axis=0)
             per_dev = [jax.device_put(arr_np, d) for d in devices]
-            out = jax.make_array_from_single_device_arrays((n, *x.shape), sharding, per_dev)
+            target_shape = (n, *x.shape)
+            try:
+                sharding: Any = jax.sharding.PmapSharding.default(target_shape, devices=devices)
+            except Exception:
+                sharding = fallback_sharding
+            out = jax.make_array_from_single_device_arrays(target_shape, sharding, per_dev)
             if hasattr(x, "delete"):
                 try:
                     x.delete()

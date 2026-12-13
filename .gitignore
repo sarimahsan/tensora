@@ -39,8 +39,19 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 
-# Local progress and notes
+# Local progress, planning, and personal notes
 docs/PROJECT_PROGRESS_AND_RESULTS.md
 docs/future.md
+docs/RESUME_AND_PORTFOLIO_SUMMARY.md
+docs/HIGH_ROI_ROADMAP.md
+docs/PROJECT_STATUS.md
+docs/PROJECT_PLAN.md
+docs/PHASE0_RESEARCH_SURVEY.md
+
+# Local-only placeholder files
+configs/.gitkeep
+results/baselines/.gitkeep
+bench/.gitkeep
+notebooks/.gitkeep
 
 
