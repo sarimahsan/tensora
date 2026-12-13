@@ -49,10 +49,17 @@ window.TENSORA_DOCS = [
             <li>JAX <code>&gt;= 0.4.30</code>, Flax NNX <code>0.10.x</code>, Optax, Safetensors, Transformers, PEFT</li>
           </ul>
 
+          <h2 id="install-pypi">Install via PyPI</h2>
+          <div class="code-wrap"><div class="code-header"><span>bash</span><button class="copy-btn">Copy</button></div><pre><code># Colab / Kaggle TPU (JAX TPU runtime already preinstalled)
+pip install tensora-tpu
+
+# Fresh Cloud TPU VM (also installs jax[tpu])
+pip install "tensora-tpu[tpu]"</code></pre></div>
+
           <h2 id="install-from-source">Install from Source</h2>
           <div class="code-wrap"><div class="code-header"><span>bash</span><button class="copy-btn">Copy</button></div><pre><code>git clone https://github.com/sarimahsan/tensora.git
 cd tensora
-pip install -e . "peft>=0.10.0" datasets psutil</code></pre></div>
+pip install -e .</code></pre></div>
 
           <h2 id="run-doctor">Run Environment Doctor</h2>
           <p>Always run <code>tensora doctor</code> first to verify active TPU chips, <code>libtpu</code> lock status, compilation cache persistence, free disk space, and that PyTorch's <code>torch_tpu</code> autoloader is blocked:</p>

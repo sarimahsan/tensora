@@ -13,8 +13,7 @@
   <a href="https://sarimahsan.github.io/tensora/documentation/"><strong>Documentation</strong></a> &middot;
   <a href="#measured-cloud-tpu-v5e-results-v100"><strong>Benchmarks</strong></a> &middot;
   <a href="#architecture-overview"><strong>Architecture</strong></a> &middot;
-  <a href="CHANGELOG.md"><strong>Changelog</strong></a> &middot;
-  <a href="docs/TENSORA_EXPANSION_ROADMAP.md"><strong>Roadmap</strong></a>
+  <a href="CHANGELOG.md"><strong>Changelog</strong></a>
 </p>
 
 # Tensora
@@ -120,7 +119,7 @@ Using `ParallelTrainer` (`jax.lax.scan` over decoder layers, `batch=8 × seq_len
 
 - **Supported Architectures:** Pre-norm GQA + RoPE + SwiGLU dense decoders parsed dynamically from HF `config.json` — **Llama 2/3/3.1/3.2**, **Qwen2/2.5**, **Qwen3** (`qk_norm` + explicit `head_dim`), and **Mistral**.
 - **Current v1 Limitations:**
-  - **Dense decoders & SFT only in v1** (Gemma 2/3, MoE, and zero-extra-HBM DPO/SimPO/GRPO are scheduled for v2; see [`docs/TENSORA_EXPANSION_ROADMAP.md`](docs/TENSORA_EXPANSION_ROADMAP.md)).
+  - **Dense decoders & SFT only in v1** (Gemma 2/3, MoE, and zero-extra-HBM DPO/SimPO/GRPO are planned for future releases).
   - **INT4 / NF4** provides weight compression with fused dequant to BF16 (not native INT4 systolic compute); **INT8 W8A8** executes natively on the TPU INT8 MXU.
   - **Attention kernel** uses portable XLA `lax.scan` tiling (`O(S)` memory across CPU & TPU); custom Pallas TPU Splash Attention for `2K–4K+` context lengths is planned for v2.
   - **Multi-chip** supports single-host 1D `"data"` mesh (`--strategy replicated|fsdp`) and passes all `68/68` tests on 8-chip TPU v5e-8; multi-host pod scaling (`v5e-16+`) is planned for v2.
@@ -135,7 +134,6 @@ All installation steps, CLI subcommands (`doctor`, `plan`, `train`, `eval`, `exp
 | :--- | :--- |
 | **[Interactive Documentation Site](https://sarimahsan.github.io/tensora/documentation/)** | Full vLLM/PyTorch-style docs portal (Quickstart, Quantization, PEFT, Multi-Chip FSDP/DP, CLI & Python API Reference, Benchmarks). |
 | **[Technical Overview & Architecture](docs/TENSORA_OVERVIEW.md)** | Deep dive into memory accounting, compile-once instrumentation, and TPU MXU quantization design. |
-| **[v2 Expansion Roadmap](docs/TENSORA_EXPANSION_ROADMAP.md)** | Planned v2 tracks: Zero-Extra-HBM DPO/SimPO/GRPO, Pallas Splash Attention, Gemma 2/3 & MoE. |
 | **[Changelog](CHANGELOG.md)** | Release notes for `v1.0.0`. |
 
 ---

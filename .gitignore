@@ -39,11 +39,12 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 
-# Local progress, planning, and personal notes
+# Local progress, planning, roadmaps, and personal notes
 docs/PROJECT_PROGRESS_AND_RESULTS.md
 docs/future.md
 docs/RESUME_AND_PORTFOLIO_SUMMARY.md
 docs/HIGH_ROI_ROADMAP.md
+docs/TENSORA_EXPANSION_ROADMAP.md
 docs/PROJECT_STATUS.md
 docs/PROJECT_PLAN.md
 docs/PHASE0_RESEARCH_SURVEY.md
